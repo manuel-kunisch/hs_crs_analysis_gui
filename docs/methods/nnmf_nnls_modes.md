@@ -270,6 +270,28 @@ When a component has no usable `H0` spectrum, the GUI tries to estimate one from
 
 If this residual estimate is not usable, the older random smooth fallback is used. In fixed-H NNLS, this residual-filled `H` becomes part of the locked spectral basis, so it should be treated as an emergency fallback rather than as a trusted reference spectrum.
 
+### Residual SVD fill
+
+The **Unseeded fill** dropdown (shown in place of **Seed-free init** while **Custom initialization** is on) chooses how missing `H0` rows are built. **Residual heuristic** is the procedure above and the default. **Residual SVD** fills all missing rows together:
+
+1. Fill background-flagged components that have no seed with the mean spectrum, as above.
+2. Fit every existing `H0` row to the (W-seed-downsampled) working data by NNLS and keep the residual `R = X − A H0`. Unlike the heuristic it is *not* clipped at zero: clipping would turn zero-mean noise into a positive offset that looks like a flat component.
+3. Take the leading singular directions of `R` (the whole image rather than the heuristic's 16 worst-explained pixels or blocks) and turn each into a non-negative spectrum with the NNDSVD sign rule [17]: of the positive and the negative part, keep the one with the larger norm product.
+4. Visit the directions from strongest to weakest and give each missing component the next direction that the existing spectra cannot imitate (separability `eta ≥ 0.10`, see [Unmixing diagnostics](unmixing_diagnostics.md)). A direction below that is skipped, and only used, flagged, when nothing else is left.
+5. Lift zero channels to 1 % of the spectrum's maximum (multiplicative updates cannot grow an exact zero), and rescale to the amplitude of the existing seeds.
+
+The SVD does not unmix: with one missing species its direction is that species, but with several missing species each direction is a mixture of them. Seeded NNMF then separates them; Fixed-H NNLS (which uses the fill to complete missing spectra in 4D series) keeps the mixture, so seed every component there. On the synthetic quickstart stack (k = 5, three or four components seeded with the true spectra, `mu` / 500 iterations) the SVD fills were usually closer to the true missing spectra than the heuristic's (e.g. cosine 0.93 vs 0.85 for the protein-like component), and faster when several rows are missing (one NNLS fit instead of one per row), but after the full NNMF the two were within a few percent of each other, each ahead in some cases. That is why the heuristic stays the default; use Residual SVD when the heuristic's few-pixel average is visibly noisy or its smoothing (Gaussian, sigma 5 channels) blurs narrow peaks.
+
+### Components already described by the others
+
+Before a seeded or fixed-H run, the GUI checks the final `H0` set for components that add nothing new and asks before continuing:
+
+- **A near-duplicate.** A component whose separability `eta` against all other spectra is below 0.10 can be imitated by them; the dialog names the most similar component and the cosine. For your own seeds this compares seeds with seeds (e.g. two ROIs drawn on the same material); for automatically filled rows it compares against everything. In seeded NNMF this is a warning about the start (the fit may still pull the components apart, or split one species between them); in fixed-H NNLS the spectra stay as they are, so such components cannot be told apart and their maps amplify noise by about `1/eta`.
+- **More components than the data supports.** When components were filled automatically and the component count exceeds the data's effective rank `K_eff` (the number of singular values above the Marchenko–Pastur noise edge, see [Unmixing diagnostics](unmixing_diagnostics.md)), the filled components may have nothing real to describe and end up fitting noise or the error of another seed. The check uses the Diagnostics dialog's estimate when it has been computed (it can use a noise ROI), otherwise the same estimate from the Immerkaer noise level. It deliberately looks at the data, not at the residual of the seeds: real seeds (ROI means, slightly shifted references) leave structured residual that would pass any residual noise test, and the residual of an NNLS fit has more strong directions than there are missing species. The Immerkaer estimate is conservative on finely textured data, so `K_eff` errs low there; when all components have your own seeds, the count is left to the Diagnostics badge.
+- **Nothing left at all.** When the residual heuristic finds no unexplained signal and falls back to a random spectrum, that component is reported too.
+
+Mean-spectrum background fills are left out of these checks, because the data mean is a mix of every species by construction. The `eta < 0.10` cut is the diagnostics' fixed "effectively not separable at realistic SNR" level: at very high SNR two such spectra can still be unmixed, so treat a duplicate warning for your own seeds as a prompt to check, not as proof. The same separability numbers appear in the **Diagnostics…** badge and the seed window; the dialog only interrupts for the critical cases.
+
 ### Spectral information and W overwrite
 
 The **Overwrite existing W with H-based map** option controls whether W maps that came from spectral information are kept or replaced.

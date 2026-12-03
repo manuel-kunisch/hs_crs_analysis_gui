@@ -16,6 +16,7 @@ from hs_mosaic.widgets import nnls_pytorch
 from hs_mosaic.widgets import torch_devices
 from hs_mosaic.widgets import torch_nmf
 from hs_mosaic.widgets.spectral_axis import normalize_spectral_unit, spectral_axis_label
+from hs_mosaic.widgets.unmixing_diagnostics import ETA_CRITICAL, RankEstimate, estimate_noise_sigma, separability
 
 d_type = '16bit'
 
@@ -25,6 +26,80 @@ logger = logging.getLogger(__name__)
 # 'custom' (the user's seeds) is controlled separately by ``custom_nnmf_init``.
 SEED_FREE_INIT_METHODS: tuple[str, ...] = ('random', 'nndsvd', 'nndsvda', 'nndsvdar')
 SVD_INIT_METHODS: frozenset[str] = frozenset({'nndsvd', 'nndsvda', 'nndsvdar'})
+
+# How components without a seed get their H spectrum in seeded (custom) NNMF
+# and when Fixed-H NNLS completes missing spectra:
+#   'residual'     - per component, the average of the worst-explained pixels
+#                    after fitting the other seeds (the pre-v0.9.11 behaviour)
+#   'residual_svd' - the leading directions of the whole residual (data minus
+#                    what all seeds explain), NNDSVD sign rule
+UNSEEDED_FILL_METHODS: tuple[str, ...] = ('residual', 'residual_svd')
+# Extra residual directions the SVD fill may move on to when a leading one is
+# already described by the existing spectra.
+RESIDUAL_SVD_EXTRA_CANDIDATES = 3
+# Zero channels of an SVD fill spectrum are lifted to this fraction of its
+# maximum: multiplicative updates cannot grow an exact zero.
+RESIDUAL_SVD_FLOOR = 0.01
+
+
+def nndsvd_spectrum(u: np.ndarray, v: np.ndarray) -> tuple[np.ndarray | None, float]:
+    """Non-negative spectrum from one singular pair, by the NNDSVD sign rule.
+
+    The pair's sign is arbitrary, so the positive and the negative part are
+    both candidates and the part with the larger ``||u_part|| * ||v_part||``
+    wins (Boutsidis & Gallopoulos 2008). Returns the unit-norm spectrum (the
+    ``v`` part) and that norm product (1.0 for a single-signed pair), or
+    ``(None, 0.0)`` when both parts are empty.
+    """
+    u = np.asarray(u, dtype=np.float64)
+    v = np.asarray(v, dtype=np.float64)
+    u_p, v_p = np.maximum(u, 0.0), np.maximum(v, 0.0)
+    u_n, v_n = np.maximum(-u, 0.0), np.maximum(-v, 0.0)
+    m_p = float(np.linalg.norm(u_p) * np.linalg.norm(v_p))
+    m_n = float(np.linalg.norm(u_n) * np.linalg.norm(v_n))
+    part, weight = (v_p, m_p) if m_p >= m_n else (v_n, m_n)
+    norm = float(np.linalg.norm(part))
+    if weight <= 0.0 or norm <= 0.0:
+        return None, 0.0
+    return part / norm, weight
+
+
+def leading_singular_directions(matrix: np.ndarray, n_directions: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Exact leading singular triplets of a tall (pixels, channels) matrix.
+
+    Uses the eigen-decomposition of the small ``channels x channels`` Gram
+    matrix, so memory stays at ``pixels x n_directions`` and the result is
+    deterministic (no randomized SVD). Accurate for the leading directions,
+    which are the only ones this is used for. Returns ``U`` (pixels, n),
+    ``S`` (n,) and ``Vt`` (n, channels), ordered by decreasing ``S``.
+    """
+    m = np.asarray(matrix, dtype=np.float64)
+    n_directions = int(max(0, min(n_directions, m.shape[1])))
+    gram = m.T @ m
+    eigenvalues, eigenvectors = np.linalg.eigh(gram)
+    order = np.argsort(eigenvalues)[::-1][:n_directions]
+    singular = np.sqrt(np.maximum(eigenvalues[order], 0.0))
+    vt = eigenvectors[:, order].T
+    u = m @ vt.T
+    nonzero = singular > 0.0
+    u[:, nonzero] /= singular[nonzero]
+    u[:, ~nonzero] = 0.0
+    return u, singular, vt
+
+
+def singular_values_chunked(matrix: np.ndarray, chunk_rows: int = 65536) -> np.ndarray:
+    """All singular values (decreasing) of a tall matrix, via a float64 Gram
+    matrix accumulated in row chunks, so a large float32 image never needs a
+    full float64 copy. Rank-deficient directions come out as (near) zeros."""
+    m = np.asarray(matrix)
+    n_channels = m.shape[1]
+    gram = np.zeros((n_channels, n_channels), dtype=np.float64)
+    for start in range(0, m.shape[0], chunk_rows):
+        block = np.asarray(m[start:start + chunk_rows], dtype=np.float64)
+        block = np.nan_to_num(block, nan=0.0, posinf=0.0, neginf=0.0)
+        gram += block.T @ block
+    eigenvalues = np.linalg.eigvalsh(gram)
+    return np.sqrt(np.maximum(eigenvalues[::-1], 0.0))
 
 
 def _sanitize_nmf_input(data: np.ndarray) -> np.ndarray:
@@ -125,6 +200,14 @@ class MultivariateAnalyzer(object):
         # built its start (from the analysis thread); the GUI uses it to show
         # the start in the seed window without computing it a second time.
         self.seed_free_start_callback: Callable[[dict], None] | None = None
+        # How H spectra of components without a seed are filled (UNSEEDED_FILL_METHODS).
+        self.unseeded_fill: str = 'residual'
+        # component -> how its H row was filled since the last reset_seeds()
+        # ({'method', ...}); read by review_component_spectra().
+        self.unseeded_fill_log: dict[int, dict] = {}
+        # (id, shape) of the cube / data the cached noise sigma / rank belongs to
+        self._noise_sigma_cache: tuple[tuple, float] | None = None
+        self._rank_cache: tuple[tuple, RankEstimate] | None = None
         self.spectral_info = None
         self.spectral_units = "cm⁻¹"
         self.wavenumbers = None
@@ -341,6 +424,10 @@ class MultivariateAnalyzer(object):
         self._seed_free_start = None
         self.last_seed_free_start = None
         self.last_nnmf_info = None
+        self.unseeded_fill_log = {}
+        # keyed on id(): drop them so a new array that reuses an old id cannot hit
+        self._noise_sigma_cache = None
+        self._rank_cache = None
         self.wavenumbers = wavenumbers
         if self.raw_data_3d is not None:
             logger.info(f'{self.raw_data_3d.shape=}')
@@ -402,6 +489,16 @@ class MultivariateAnalyzer(object):
             )
         self.seed_free_init = init
         logger.info("Seed-free NNMF init updated to %s", self.seed_free_init)
+
+    def set_unseeded_fill(self, method: str):
+        """Choose how H spectra of components without a seed are filled (UNSEEDED_FILL_METHODS)."""
+        method = (method or 'residual').strip().lower()
+        if method not in UNSEEDED_FILL_METHODS:
+            raise ValueError(
+                f"Unsupported unseeded-component fill '{method}'. Expected one of {UNSEEDED_FILL_METHODS}."
+            )
+        self.unseeded_fill = method
+        logger.info("Unseeded-component fill updated to %s", self.unseeded_fill)
 
     def set_nnmf_solver(self, solver: str):
         solver = (solver or 'mu').strip().lower()
@@ -1450,6 +1547,7 @@ class MultivariateAnalyzer(object):
         self.seed_H_background_flag = np.zeros(self._n_components, dtype=bool)
         self.seed_W = np.zeros((self.data_2d.shape[0], self._n_components))
         self._clear_nnls_abundance_cache()
+        self.unseeded_fill_log = {}
 
     def set_H_seed(self, component: int, spectrum: np.array, flag_background:bool=False) -> None:
         if self.seed_H is None:
@@ -1459,6 +1557,8 @@ class MultivariateAnalyzer(object):
         if spectrum.shape[0] == self.raw_data_3d.shape[0]:
             self.seed_H[component] = spectrum
             self.seed_H_background_flag[component] = flag_background
+            # a user seed replaces any automatic fill of this row
+            self.unseeded_fill_log.pop(int(component), None)
         else:
             raise ShapeError(self.raw_data_3d.shape[0], spectrum.shape)
 
@@ -1663,9 +1763,10 @@ class MultivariateAnalyzer(object):
 
         return max(float(np.mean(self.data_2d, axis=None)), eps)
 
-    def set_up_residual_or_random_H_seed(self, i):
+    def set_up_residual_or_random_H_seed(self, i) -> str:
         """
-        Tries to estimate the residual or random seed
+        Tries to estimate the residual or random seed.
+        Returns 'residual' or 'random', whichever filled the row.
         """
         if self.seed_H is None:
             self.seed_H = np.zeros((self._n_components, self.raw_data_3d.shape[0]))
@@ -1680,7 +1781,7 @@ class MultivariateAnalyzer(object):
             self.seed_H[i] = residual_seed
             logger.info('Created residual-based H seed for component %s', i)
             self._clear_nnls_abundance_cache()
-            return
+            return 'residual'
 
         avg_intensity = np.mean(self.data_2d, axis=None)
         self.seed_H[i] = np.full_like(self.seed_H[i], avg_intensity)
@@ -1690,6 +1791,7 @@ class MultivariateAnalyzer(object):
         # rescale the curve such that its average equals the average of the data
         self.seed_H[i] = self.seed_H[i] * avg_intensity / np.mean(self.seed_H[i], axis=None)
         self._clear_nnls_abundance_cache()
+        return 'random'
 
 
     def set_up_missing_W_seeds(
@@ -1748,18 +1850,361 @@ class MultivariateAnalyzer(object):
         if remaining_components.size > 0:
             self.clear_H_seed_scale_reference()
 
+        method = self.unseeded_fill if self.unseeded_fill in UNSEEDED_FILL_METHODS else 'residual'
+        if method == 'residual_svd' and remaining_components.size > 0:
+            # Background components first (mean spectrum, as below), so the SVD
+            # fill models what is left beyond the seeds AND the background.
+            svd_components = []
+            for cmp in remaining_components:
+                if self.seed_H_background_flag[cmp]:
+                    self._fill_background_H_with_mean(int(cmp))
+                else:
+                    svd_components.append(int(cmp))
+            leftover = self._fill_unseeded_H_with_residual_svd(svd_components) if svd_components else []
+            if leftover:
+                logger.warning(
+                    'Residual SVD could not fill components %s; using the residual heuristic for them.', leftover
+                )
+            remaining_components = np.asarray(leftover, dtype=int)
+
         # iterate over all components and create the H seeds
         for cmp in remaining_components:
             self._maybe_yield_to_ui()
             logger.info(f'Creating H seed for component {cmp}')
             if self.seed_H_background_flag[cmp]:
-                # background components are not initialitzed from NNLS residual data
-                logger.info(f'Component {cmp} is marked as background, using raw data for H seed estimation')
-                self.seed_H[cmp] = np.mean(self.data_2d, axis=0)
-                self._clear_nnls_abundance_cache()
+                self._fill_background_H_with_mean(int(cmp))
                 continue
-            self.set_up_residual_or_random_H_seed(cmp)
+            filled_by = self.set_up_residual_or_random_H_seed(cmp)
+            self.unseeded_fill_log[int(cmp)] = {"method": filled_by}
         return True
+
+    def _fill_background_H_with_mean(self, component: int) -> None:
+        # background components are not initialized from NNLS residual data
+        logger.info(f'Component {component} is marked as background, using raw data for H seed estimation')
+        self.seed_H[component] = np.mean(self.data_2d, axis=0)
+        self._clear_nnls_abundance_cache()
+        self.unseeded_fill_log[int(component)] = {"method": "background_mean"}
+
+    def _cube_noise_sigma(self) -> float:
+        """Per-pixel noise sigma of the loaded cube (Immerkaer), cached per cube.
+
+        The same estimate the Diagnostics dialog uses without a noise ROI. It
+        is conservative on finely textured data (too high), which makes the
+        effective rank, and so the component-count check, err towards
+        reporting fewer supported components.
+        """
+        cube = self.raw_data_3d
+        if cube is None or np.ndim(cube) != 3:
+            return float('nan')
+        key = (id(cube), tuple(np.shape(cube)))
+        cached = self._noise_sigma_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        try:
+            sigma = float(estimate_noise_sigma(cube))
+        except Exception:
+            logger.debug("Noise estimate of the cube failed.", exc_info=True)
+            sigma = float('nan')
+        self._noise_sigma_cache = (key, sigma)
+        return sigma
+
+    def estimate_effective_rank(self) -> RankEstimate | None:
+        """Effective rank of the analysis data (``data_2d``), cached per data.
+
+        Same rule as ``unmixing_diagnostics.effective_rank_from_cube``: the
+        number of singular values above the Marchenko-Pastur noise edge
+        ``sigma * (sqrt(pixels) + sqrt(channels))`` with the Immerkaer sigma
+        of the cube. The singular values come from a chunked Gram matrix, so a
+        large image costs one pass and no float64 copy. Independent of the
+        seeds, so seed errors cannot pass for signal. None without data.
+        """
+        if self.data_2d is None or np.ndim(self.data_2d) != 2 or self.data_2d.size == 0:
+            return None
+        key = (id(self.data_2d), tuple(self.data_2d.shape))
+        cached = self._rank_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        n_pixels, n_channels = self.data_2d.shape
+        sv = singular_values_chunked(self.data_2d)[:min(n_pixels, n_channels)]
+        total = float(np.sum(sv ** 2))
+        ratio = (sv ** 2) / total if total > 0 else np.zeros_like(sv)
+        cumulative = np.cumsum(ratio)
+        k_variance = {
+            float(level): int(min(int(np.searchsorted(cumulative, level) + 1), sv.size))
+            for level in (0.99, 0.999)
+        }
+        sigma = self._cube_noise_sigma()
+        if np.isfinite(sigma) and sigma > 0:
+            threshold = sigma * (np.sqrt(n_pixels) + np.sqrt(n_channels))
+            k_noise = int(np.count_nonzero(sv > threshold))
+        else:
+            sigma, threshold, k_noise = float('nan'), float('nan'), 0
+        estimate = RankEstimate(
+            singular_values=sv,
+            explained_variance_ratio=ratio,
+            cumulative_variance=cumulative,
+            n_pixels=int(n_pixels),
+            n_channels=int(n_channels),
+            noise_sigma=float(sigma),
+            noise_threshold=float(threshold),
+            k_noise=k_noise,
+            k_variance=k_variance,
+        )
+        self._rank_cache = (key, estimate)
+        return estimate
+
+    def review_component_count(self, rank: RankEstimate | None = None) -> dict | None:
+        """Report when automatically filled components exceed what the data supports.
+
+        Compares the component count with the data's effective rank (``rank``,
+        e.g. the Diagnostics dialog's estimate with a noise ROI, or
+        ``estimate_effective_rank()`` when None). Only reported when some
+        component was filled automatically (not background-mean fills): those
+        are the components that may have nothing real to describe. Returns
+        ``{'n_components', 'k_eff', 'filled'}`` or None.
+        """
+        filled = sorted(
+            index for index, log in self.unseeded_fill_log.items()
+            if index < self._n_components and log.get("method") != "background_mean"
+        )
+        if not filled:
+            return None
+        if rank is None:
+            try:
+                rank = self.estimate_effective_rank()
+            except Exception:
+                logger.debug("Effective-rank estimate failed.", exc_info=True)
+                return None
+        if rank is None or not rank.has_noise_estimate or rank.k_noise <= 0:
+            return None
+        if self._n_components <= rank.k_eff:
+            return None
+        return {"n_components": int(self._n_components), "k_eff": int(rank.k_eff), "filled": filled}
+
+    def _fill_unseeded_H_with_residual_svd(self, components: list[int]) -> list[int]:
+        """Fill the H rows of ``components`` from the data the existing seeds leave unexplained.
+
+        Components are grouped by the data they use (raw or background-subtracted,
+        as for the residual heuristic), and each group is filled from that data.
+        Returns the components that could not be filled.
+        """
+        groups: dict[str, tuple[np.ndarray, list[int]]] = {}
+        for component in components:
+            image_data, source_key = self._get_image_data_and_source_key(component, bgd=False)
+            groups.setdefault(source_key, (image_data, []))[1].append(int(component))
+        leftover: list[int] = []
+        for source_key, (image_data, group) in groups.items():
+            self._maybe_yield_to_ui()
+            leftover.extend(self._residual_svd_fill_group(image_data, source_key, group))
+        return leftover
+
+    @staticmethod
+    def select_residual_candidates(
+            reference_rows: list[np.ndarray],
+            candidates: list[np.ndarray | None],
+            n_needed: int,
+            eta_threshold: float = ETA_CRITICAL,
+    ) -> list[tuple[int, float, bool]]:
+        """Pick ``n_needed`` candidate spectra that add something new.
+
+        Candidates are visited in order (strongest residual direction first). A
+        candidate is accepted when its separability ``eta`` against the
+        reference spectra plus the candidates accepted so far is at least
+        ``eta_threshold``, i.e. the existing spectra cannot imitate it.
+        Candidates below the threshold are skipped, and only used, flagged as
+        duplicates and still in order, when too few others are left.
+        Returns ``(candidate_index, eta, duplicate)`` per pick, at most n_needed.
+        """
+        accepted: list[tuple[int, float, bool]] = []
+        skipped: list[tuple[int, float]] = []
+        rows = [np.asarray(r, dtype=np.float64) for r in reference_rows]
+        for index, candidate in enumerate(candidates):
+            if len(accepted) >= n_needed:
+                break
+            if candidate is None:
+                continue
+            if rows:
+                eta = float(separability(np.vstack(rows + [candidate])).eta[-1])
+            else:
+                eta = 1.0
+            if eta >= eta_threshold:
+                accepted.append((index, eta, False))
+                rows.append(np.asarray(candidate, dtype=np.float64))
+            else:
+                skipped.append((index, eta))
+        while len(accepted) < n_needed and skipped:
+            index, eta = skipped.pop(0)
+            accepted.append((index, eta, True))
+        return accepted
+
+    def _residual_directions(self, image_data: np.ndarray, source_key: str,
+                             targets: list[int], n_directions: int) -> dict | None:
+        """SVD of what the existing H seeds leave unexplained in ``image_data``.
+
+        Every H row with signal that is not in ``targets`` is fitted by NNLS (on
+        the W-seed-downsampled data, as the residual heuristic does), and the
+        leading ``n_directions`` of the residual are returned. None when there
+        is no data.
+        """
+        eps = getattr(self, "nnmf_epsilon", 1e-8)
+        if image_data is None or np.size(image_data) == 0:
+            return None
+        # The fill is a spectrum, so nothing has to be upsampled afterwards.
+        small, _ = self._maybe_downsample_for_w_seed(image_data)
+        X = np.asarray(small, dtype=np.float64)
+        X = np.maximum(np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0), 0.0)
+
+        target_set = set(int(t) for t in targets)
+        basis_components: list[int] = []
+        basis_columns: list[np.ndarray] = []
+        for index in range(min(self.seed_H.shape[0], self._n_components)):
+            if index in target_set:
+                continue
+            prepared = self._prepare_fixed_h_component(self.seed_H[index], eps=eps)
+            if prepared is not None:
+                basis_components.append(index)
+                basis_columns.append(prepared)
+
+        if basis_columns:
+            basis = np.column_stack(basis_columns)
+            abundance, _ = self.build_nnls_abundance_matrix(X, basis, eps, f'residual-svd-{source_key}')
+            # NOT clipped at zero: clipping turns zero-mean noise into a positive
+            # offset that the SVD would report as a strong flat "component".
+            residual = X - np.asarray(abundance, dtype=np.float64) @ basis.T
+        else:
+            residual = X
+
+        n_pixels, n_channels = residual.shape
+        n_directions = int(max(0, min(n_directions, n_pixels, n_channels)))
+        u, singular, vt = leading_singular_directions(residual, n_directions)
+        x_norm = float(np.linalg.norm(X))
+        return {
+            "u": u, "singular": singular, "vt": vt,
+            "residual_fraction": float(np.linalg.norm(residual) / x_norm) if x_norm > 0 else float('nan'),
+            "basis_components": basis_components,
+            "basis_columns": basis_columns,
+        }
+
+    def _residual_svd_fill_group(self, image_data: np.ndarray, source_key: str, components: list[int]) -> list[int]:
+        eps = getattr(self, "nnmf_epsilon", 1e-8)
+        if not components:
+            return []
+        stats = self._residual_directions(
+            image_data, source_key, components, len(components) + RESIDUAL_SVD_EXTRA_CANDIDATES,
+        )
+        if stats is None or stats["singular"].size == 0:
+            return list(components)
+        u, singular, vt = stats["u"], stats["singular"], stats["vt"]
+        candidates = [nndsvd_spectrum(u[:, j], vt[j])[0] for j in range(singular.size)]
+
+        # Fills are checked against the user's seeds and earlier fills, but not
+        # against mean-spectrum background fills: the data mean is a mix of
+        # every species by construction and would make each of them look known.
+        reference_rows = [
+            column for index, column in zip(stats["basis_components"], stats["basis_columns"])
+            if self.unseeded_fill_log.get(index, {}).get("method") != "background_mean"
+        ]
+        picks = self.select_residual_candidates(reference_rows, candidates, len(components))
+        reference_scale = self._get_reference_H_seed_scale(eps=eps)
+
+        for component, (candidate_index, eta, duplicate) in zip(components, picks):
+            spectrum = np.asarray(candidates[candidate_index], dtype=np.float64)
+            spectrum = np.maximum(spectrum, RESIDUAL_SVD_FLOOR * float(np.max(spectrum)))
+            spectrum = spectrum * reference_scale / max(float(np.mean(spectrum)), eps)
+            self.seed_H[component] = spectrum
+            s_value = float(singular[candidate_index])
+            self.unseeded_fill_log[int(component)] = {
+                "method": "residual_svd",
+                "direction": int(candidate_index),
+                "singular_value": s_value,
+                "eta_at_fill": float(eta),
+                "skipped_as_duplicate": bool(duplicate),
+                "residual_fraction": stats["residual_fraction"],
+                "source": source_key,
+            }
+            logger.info(
+                'Residual SVD fill: component %s <- residual direction %s (s=%.4g, eta=%.3f%s)',
+                component, candidate_index, s_value, eta,
+                ', duplicate of existing spectra' if duplicate else '',
+            )
+        self._clear_nnls_abundance_cache()
+        return list(components[len(picks):])
+
+    def review_component_spectra(self, eta_threshold: float = ETA_CRITICAL) -> list[dict]:
+        """Check the current H seeds for components that add nothing new.
+
+        Two kinds of entries, one per affected component:
+
+        * every component filled automatically since the last reset
+          (``unseeded_fill_log``): ``status`` is ``'duplicate'`` when its eta
+          against all other spectra is below ``eta_threshold`` (the others can
+          imitate it), ``'no_signal'`` when the residual heuristic found nothing
+          left at all and used a random spectrum, else ``'ok'``;
+        * user seeds that are near-duplicates of other user seeds
+          (eta below the threshold among the seeds alone): ``status 'duplicate'``,
+          ``method 'seed'``.
+
+        Mean-spectrum background fills are left out of both checks (the data
+        mean is a mix of every species by construction). Each entry carries
+        ``component``, ``method``, ``status``, ``eta``, ``max_cosine`` and
+        ``partner`` (component index of the most similar other spectrum, or None).
+        """
+        if self.seed_H is None:
+            return []
+        eps = getattr(self, "nnmf_epsilon", 1e-8)
+        n = min(self.seed_H.shape[0], self._n_components)
+        rows: dict[int, np.ndarray] = {}
+        for index in range(n):
+            if self.unseeded_fill_log.get(index, {}).get("method") == "background_mean":
+                continue
+            prepared = self._prepare_fixed_h_component(self.seed_H[index], eps=eps)
+            if prepared is not None:
+                rows[index] = prepared
+        if not rows:
+            return []
+
+        def _scores(indices: list[int]) -> dict[int, tuple[float, float, int | None]]:
+            if len(indices) < 2:
+                return {i: (1.0, 0.0, None) for i in indices}
+            sep = separability(np.vstack([rows[i] for i in indices]))
+            out = {}
+            for pos, i in enumerate(indices):
+                partner_pos = int(sep.worst_partner[pos])
+                out[i] = (
+                    float(sep.eta[pos]),
+                    float(sep.max_cosine[pos]),
+                    indices[partner_pos] if partner_pos >= 0 else None,
+                )
+            return out
+
+        all_indices = sorted(rows)
+        filled = [i for i in all_indices if i in self.unseeded_fill_log]
+        seeded = [i for i in all_indices if i not in self.unseeded_fill_log]
+        all_scores = _scores(all_indices)
+        seed_scores = _scores(seeded)
+
+        report: list[dict] = []
+        for index in filled:
+            log = self.unseeded_fill_log[index]
+            eta, max_cosine, partner = all_scores[index]
+            if eta < eta_threshold:
+                status = 'duplicate'
+            elif log.get("method") == 'random':
+                status = 'no_signal'
+            else:
+                status = 'ok'
+            report.append({
+                "component": index, "method": log.get("method"), "status": status,
+                "eta": eta, "max_cosine": max_cosine, "partner": partner,
+            })
+        for index in seeded:
+            eta, max_cosine, partner = seed_scores[index]
+            if eta < eta_threshold:
+                report.append({
+                    "component": index, "method": "seed", "status": 'duplicate',
+                    "eta": eta, "max_cosine": max_cosine, "partner": partner,
+                })
+        return sorted(report, key=lambda entry: entry["component"])
 
     def make_W_seeds_from_spectral_info(self, reset_old_seed=True, debug_mode=True):
         """ testing function if the spectal info is correctly interpreted """

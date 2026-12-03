@@ -28,6 +28,20 @@ this project uses [Semantic Versioning](https://semver.org/).
   display). The methods page explains why NNDSVD results look the crispest
   without being the most accurate, and why NNDSVDa is unsuitable for raw
   intensity data.
+- **Residual SVD fill for unseeded components.** With **Custom
+  initialization** on, the row below it becomes **Unseeded fill**: the
+  **Residual heuristic** (default, unchanged) or **Residual SVD**, which fits
+  all existing seeds at once and gives the unseeded components the strongest
+  directions of what they leave unexplained (all pixels, NNDSVD sign rule, no
+  smoothing), skipping directions the existing spectra can already imitate.
+  Also used when Fixed-H NNLS completes missing spectra. Stored in presets as
+  `nnmf_unseeded_fill`; older presets load as the heuristic.
+- **Warning for components that add nothing new.** Before a seeded or
+  Fixed-H run, a dialog lists components that are already described by the
+  others: seeds that are near-duplicates of other seeds (separability
+  eta < 0.10), filled components that copy an existing spectrum, and
+  automatically filled components when the component count exceeds the
+  data's effective rank (the Diagnostics estimate).
 
 ### Fixed
 - **Show Seeds no longer shows unused seeds.** For a seed-free (random) result

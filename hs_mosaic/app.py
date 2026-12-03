@@ -689,6 +689,8 @@ class MainApplication(QtWidgets.QMainWindow):
             "custom_model": self.analysis_manager.mv_analyzer.custom_nnmf_init,
             # v0.9.11+: start used when custom_model is False (random / nndsvd / nndsvda / nndsvdar).
             "nnmf_seed_free_init": self.analysis_manager.mv_analyzer.seed_free_init,
+            # v0.9.11+: how unseeded components are filled when custom_model is True (residual / residual_svd).
+            "nnmf_unseeded_fill": self.analysis_manager.mv_analyzer.unseeded_fill,
             "nnmf_solver": self.analysis_manager.mv_analyzer.nnmf_solver,
             "nnmf_backend": self.analysis_manager.mv_analyzer.nnmf_backend_preference,
             "nnmf_max_iter": int(self.analysis_manager.mv_analyzer.nnmf_max_iter),
@@ -915,6 +917,8 @@ class MainApplication(QtWidgets.QMainWindow):
         self.analysis_manager.mv_analyzer.set_custom_nnmf_init(custom_model)
         # Presets from before v0.9.11 have no key; they always ran random seed-free NNMF.
         self.analysis_manager.set_seed_free_init(preset.get("nnmf_seed_free_init", "random"))
+        # ... and always filled unseeded components with the residual heuristic.
+        self.analysis_manager.set_unseeded_fill(preset.get("nnmf_unseeded_fill", "residual"))
         nnmf_solver = str(preset.get("nnmf_solver", "mu")).lower()
         if nnmf_solver not in {"cd", "mu"}:
             nnmf_solver = "mu"

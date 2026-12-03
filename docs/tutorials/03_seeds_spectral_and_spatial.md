@@ -70,6 +70,10 @@ If no stable residual candidate can be built, the legacy random smooth fallback 
 
 *A three-kind CARS microbead mixture with only two components seeded from ROIs. The third type (polystyrene, cyan) is left without a spectrum; the residual fallback fits the two known spectra, takes the strongest unexplained-residual pixels, and recovers the missing polystyrene spectrum — filling the third component without a drawn ROI.*
 
+**Unseeded fill.** While **Custom initialization** is on, the row below it reads **Unseeded fill** and chooses how such missing spectra are built: **Residual heuristic** (the procedure above, default) or **Residual SVD**, which fits all existing seeds at once and takes the strongest directions of what they leave unexplained, over the whole image and without smoothing. Residual SVD skips a direction that the existing spectra can already imitate. See [Residual SVD fill](../methods/nnmf_nnls_modes.md#residual-svd-fill) for details.
+
+**Components that add nothing new.** Before the run starts, the GUI warns when a component is already described by the others: a seed that is nearly the same spectrum as another seed (for example two ROIs on the same material), a filled component that copies an existing one, or filled components beyond the data's effective rank (the number of components the data supports above its noise, as in **Diagnostics…**), which means the component count is too high. **Continue anyway** runs as configured; **Cancel** lets you reduce the count or add a seed.
+
 In the ROI table, these appear as normal ROI rows or dummy ROI rows. A dummy ROI does not need to correspond to a drawn spatial region; it can carry a spectrum or a fixed W map.
 
 ## W Seeds: Spatial Information

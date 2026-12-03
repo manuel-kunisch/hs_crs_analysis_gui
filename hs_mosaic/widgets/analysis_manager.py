@@ -75,6 +75,31 @@ SEED_FREE_INIT_DESCRIPTIONS: dict[str, tuple[str, str]] = {
     ),
 }
 
+# How components without a seed are filled in seeded NNMF (and when Fixed-H NNLS
+# completes missing spectra): key -> (dropdown text, tooltip). Order is the
+# dropdown order; keys must match multivariate_analyzer.UNSEEDED_FILL_METHODS.
+UNSEEDED_FILL_DESCRIPTIONS: dict[str, tuple[str, str]] = {
+    "residual": (
+        "Residual heuristic",
+        "Residual heuristic (default, the behaviour before v0.9.11): one component\n"
+        "at a time, fit the existing seeds, average the 16 pixels they explain worst\n"
+        "(16 blocks of pixels while W-seed downsampling is on) and smooth the result\n"
+        "(Gaussian, sigma 5 channels). If nothing is left, a smooth random spectrum\n"
+        "is used. Built from few pixels, and the smoothing blurs narrow peaks.",
+    ),
+    "residual_svd": (
+        "Residual SVD",
+        "Residual SVD: fit all existing seeds at once, then take the strongest\n"
+        "independent directions of what they leave unexplained (an SVD of the\n"
+        "residual over the whole image; NNDSVD sign rule, no smoothing) as the\n"
+        "spectra of the unseeded components. A direction the existing spectra can\n"
+        "already imitate (separability eta < 0.10) is skipped for the next one.\n"
+        "Deterministic. With several unseeded components each fill can be a mix of\n"
+        "the missing species: seeded NNMF then separates them, but Fixed-H NNLS keeps\n"
+        "the spectra as filled. W maps come from 'W map from H'.",
+    ),
+}
+
 
 PREVIEW_SEEDS_TOOLTIP = (
     "Build the full seed set (H and the W maps, exactly as a run would)\n"
@@ -290,6 +315,9 @@ class AnalysisManager(QtCore.QObject):
         self.custom_init_check: QtWidgets.QCheckBox | None = None
         self.seed_free_init_label: QtWidgets.QLabel | None = None
         self.seed_free_init_dropdown: QtWidgets.QComboBox | None = None
+        self.unseeded_fill_label: QtWidgets.QLabel | None = None
+        self.unseeded_fill_dropdown: QtWidgets.QComboBox | None = None
+        self.init_option_stack: QtWidgets.QStackedWidget | None = None
         self.fixed_h_nnls_only_check: QtWidgets.QCheckBox | None = None
         self.fast_multislice_nnmf_check: QtWidgets.QCheckBox | None = None
         self.scale_w_to_16bit_check: QtWidgets.QCheckBox | None = None
@@ -482,7 +510,11 @@ class AnalysisManager(QtCore.QObject):
         # Seed-free start (scikit-learn's NMF init names), used only when
         # Custom initialization is off. Each entry has its own tooltip; the
         # combo's tooltip repeats the explanation of the current choice.
-        seed_free_row = QtWidgets.QHBoxLayout()
+        # Seed-free init (Custom off) and Unseeded fill (Custom on) share one
+        # row: a QStackedWidget shows whichever applies, so the panel does not
+        # grow on small screens.
+        seed_free_page = QtWidgets.QWidget()
+        seed_free_row = QtWidgets.QHBoxLayout(seed_free_page)
         seed_free_row.setContentsMargins(0, 0, 0, 0)
         seed_free_row.setSpacing(8)
         self.seed_free_init_label = QtWidgets.QLabel("Seed-free init:")
@@ -500,7 +532,32 @@ class AnalysisManager(QtCore.QObject):
         seed_free_row.addWidget(self.seed_free_init_label)
         seed_free_row.addWidget(self.seed_free_init_dropdown)
         seed_free_row.addStretch(1)
-        method_layout.addLayout(seed_free_row)
+
+        unseeded_page = QtWidgets.QWidget()
+        unseeded_row = QtWidgets.QHBoxLayout(unseeded_page)
+        unseeded_row.setContentsMargins(0, 0, 0, 0)
+        unseeded_row.setSpacing(8)
+        self.unseeded_fill_label = QtWidgets.QLabel("Unseeded fill:")
+        self.unseeded_fill_dropdown = QtWidgets.QComboBox()
+        for fill_key, (fill_text, fill_tip) in UNSEEDED_FILL_DESCRIPTIONS.items():
+            self.unseeded_fill_dropdown.addItem(fill_text, fill_key)
+            self.unseeded_fill_dropdown.setItemData(
+                self.unseeded_fill_dropdown.count() - 1, fill_tip, QtCore.Qt.ToolTipRole
+            )
+        self.unseeded_fill_dropdown.setSizePolicy(QtWidgets.QSizePolicy.Maximum, QtWidgets.QSizePolicy.Maximum)
+        self.unseeded_fill_dropdown.currentIndexChanged.connect(self._on_unseeded_fill_changed)
+        initial_fill_index = max(0, self.unseeded_fill_dropdown.findData(self.mv_analyzer.unseeded_fill))
+        self.unseeded_fill_dropdown.setCurrentIndex(initial_fill_index)
+        unseeded_row.addWidget(self.unseeded_fill_label)
+        unseeded_row.addWidget(self.unseeded_fill_dropdown)
+        unseeded_row.addStretch(1)
+
+        self.init_option_stack = QtWidgets.QStackedWidget()
+        self.init_option_stack.addWidget(seed_free_page)   # index 0: Custom off
+        self.init_option_stack.addWidget(unseeded_page)    # index 1: Custom on
+        self.init_option_stack.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Maximum)
+        method_layout.addWidget(self.init_option_stack)
+        self._on_unseeded_fill_changed(initial_fill_index)
 
         self.fixed_h_nnls_only_check = QtWidgets.QCheckBox("Fixed-H NNLS mode")
         self.fixed_h_nnls_only_check.setToolTip(
@@ -891,6 +948,8 @@ class AnalysisManager(QtCore.QObject):
             custom_init_check,
              self.seed_free_init_label,
             self.seed_free_init_dropdown,
+            self.unseeded_fill_label,
+            self.unseeded_fill_dropdown,
             self.fixed_h_nnls_only_check,
             self.fast_multislice_nnmf_check,
             seed_panel,
@@ -1242,6 +1301,9 @@ class AnalysisManager(QtCore.QObject):
                         "Add ROI/spectral H seeds for all components first.",
                     )
                     return
+                if not self._confirm_component_spectra_review():
+                    self._finish_analysis_progress()
+                    return
             elif self.mv_analyzer.custom_nnmf_init:
                 if not self._confirm_component_seed_audit(fixed_h_mode=False):
                     self._finish_analysis_progress()
@@ -1255,6 +1317,9 @@ class AnalysisManager(QtCore.QObject):
                     self.make_all_seeds_from_inputs(show_seeds=True)
                 else:
                     self.make_all_seeds_from_inputs(show_seeds=True)
+                if not self._confirm_component_spectra_review():
+                    self._finish_analysis_progress()
+                    return
             else:
                 # Seed-free NNMF: the analysis thread builds the start and shows it
                 # in the seed window as soon as it exists (_on_seed_free_start_built),
@@ -2733,6 +2798,165 @@ class AnalysisManager(QtCore.QObject):
             seed_free_nnmf = bool(self.nnmf_radio.isChecked()) and not custom
             self.preview_seeds_button.setText("Preview start…" if seed_free_nnmf else "Preview W seeds…")
             self.preview_seeds_button.setToolTip(PREVIEW_START_TOOLTIP if seed_free_nnmf else PREVIEW_SEEDS_TOOLTIP)
+        self._sync_unseeded_fill_controls(custom)
+
+    def _sync_unseeded_fill_controls(self, custom: bool | None = None):
+        """Unseeded fill applies to NNMF with Custom initialization on; it shares the row with Seed-free init."""
+        if custom is None:
+            custom = bool(self.custom_init_check is not None and self.custom_init_check.isChecked())
+        if self.init_option_stack is not None:
+            self.init_option_stack.setCurrentIndex(1 if custom else 0)
+        if self.unseeded_fill_dropdown is None:
+            return
+        active = bool(self.nnmf_radio.isChecked()) and custom
+        self.unseeded_fill_dropdown.setEnabled(active)
+        if self.unseeded_fill_label is not None:
+            self.unseeded_fill_label.setEnabled(active)
+        current = self.unseeded_fill_dropdown.currentData()
+        current_text, current_tip = UNSEEDED_FILL_DESCRIPTIONS.get(current, UNSEEDED_FILL_DESCRIPTIONS["residual"])
+        tooltip = (
+            "How components without a seed (no ROI, spectrum or resonance-table\n"
+            "seed) get their starting spectrum in seeded NNMF. Fixed-H NNLS uses it\n"
+            "too when it completes missing spectra (4D series). Before a run, a dialog\n"
+            "reports components that are already described by the others, and filled\n"
+            "components beyond the data's effective rank (Diagnostics). Hover the\n"
+            "entries for details.\n\n"
+            f"Current: {current_text}\n{current_tip}"
+        )
+        self.unseeded_fill_dropdown.setToolTip(tooltip)
+        if self.unseeded_fill_label is not None:
+            self.unseeded_fill_label.setToolTip(tooltip)
+
+    def _on_unseeded_fill_changed(self, index: int):
+        if self.unseeded_fill_dropdown is None or index < 0:
+            return
+        self.mv_analyzer.set_unseeded_fill(self.unseeded_fill_dropdown.itemData(index))
+        self._sync_unseeded_fill_controls()
+
+    def set_unseeded_fill(self, method: str):
+        """Select the unseeded-component fill in the dropdown (and the analyzer); unknown values fall back to the residual heuristic."""
+        method = str(method or "residual").strip().lower()
+        if method not in UNSEEDED_FILL_DESCRIPTIONS:
+            logger.warning("Unknown unseeded-component fill '%s'; using the residual heuristic.", method)
+            method = "residual"
+        if self.unseeded_fill_dropdown is None:
+            self.mv_analyzer.set_unseeded_fill(method)
+            return
+        index = self.unseeded_fill_dropdown.findData(method)
+        if index == self.unseeded_fill_dropdown.currentIndex():
+            self._on_unseeded_fill_changed(index)
+        else:
+            self.unseeded_fill_dropdown.setCurrentIndex(index)
+
+    @staticmethod
+    def describe_spectra_review(report: list[dict], label_for=None, fixed_h: bool = False) -> list[str]:
+        """Plain-language lines for the problem entries of MultivariateAnalyzer.review_component_spectra.
+
+        ``fixed_h`` changes what a duplicate means: in Fixed-H NNLS the spectra
+        stay as they are, so near-duplicates cannot be told apart at all; in
+        seeded NNMF they are only starts, which the fit may still pull apart.
+        """
+        label_for = label_for or (lambda index: f"Component {index + 1}")
+        method_text = {
+            "residual": "filled by the residual heuristic",
+            "random": "filled with a random spectrum (nothing was left in the residual)",
+            "residual_svd": "filled by residual SVD",
+            "seed": "your seed",
+        }
+        lines = []
+        for entry in report:
+            status = entry.get("status")
+            if status not in ("duplicate", "no_signal"):
+                continue
+            name = label_for(int(entry["component"]))
+            how = method_text.get(entry.get("method"), "filled automatically")
+            partner = entry.get("partner")
+            partner_name = label_for(int(partner)) if partner is not None else None
+            if status == "duplicate":
+                if partner_name is not None and entry.get("max_cosine", 0.0) >= 0.95:
+                    what = f"is nearly the same spectrum as {partner_name} (cosine {entry['max_cosine']:.3f})"
+                else:
+                    what = "is almost a combination of the other spectra"
+                eta = float(entry["eta"])
+                if fixed_h:
+                    consequence = (
+                        "With H fixed, NNLS can only separate it at very high SNR: noise in its map "
+                        f"is amplified about {1.0 / max(eta, 1e-3):.0f}x."
+                    )
+                else:
+                    consequence = (
+                        "NNMF starts it where the others already are and has to pull it apart on its "
+                        "own, so it may split one species with another component or pick up noise."
+                    )
+                lines.append(f"• {name} ({how}) {what}; separability eta = {eta:.2f}. {consequence}")
+            else:
+                lines.append(
+                    f"• {name} ({how}): what the other spectra leave unexplained is at the noise "
+                    "level, so this component has nothing real to describe."
+                )
+        return lines
+
+    @staticmethod
+    def describe_component_count(count: dict | None, label_for=None) -> list[str]:
+        """Plain-language line for MultivariateAnalyzer.review_component_count."""
+        if not count:
+            return []
+        label_for = label_for or (lambda index: f"Component {index + 1}")
+        names = ", ".join(label_for(int(index)) for index in count["filled"])
+        k_eff = int(count["k_eff"])
+        return [
+            f"• {count['n_components']} components are requested, but the data rises above its noise "
+            f"in only about {k_eff} direction{'s' if k_eff != 1 else ''} (effective rank, see "
+            f"Diagnostics…). The automatically filled component(s) {names} may have nothing real to "
+            "describe and end up fitting noise or the error of another seed."
+        ]
+
+    def _confirm_component_spectra_review(self) -> bool:
+        """After seeds are built: warn about components that add nothing new.
+
+        Returns False only when the user cancels the run.
+        """
+        try:
+            report = self.mv_analyzer.review_component_spectra()
+            cached_rank = self._diagnostics_dialog.cached_rank() if self._diagnostics_dialog else None
+            count = self.mv_analyzer.review_component_count(rank=cached_rank)
+        except Exception:
+            logger.warning("Component spectra review failed; continuing without it.", exc_info=True)
+            return True
+
+        def label_for(index):
+            if self.roi_manager is not None:
+                return self.roi_manager.get_component_label(index)
+            return f"Component {index + 1}"
+
+        lines = self.describe_spectra_review(report, label_for=label_for, fixed_h=self._fixed_h_mode_enabled())
+        lines += self.describe_component_count(count, label_for=label_for)
+        if not lines:
+            return True
+        for line in lines:
+            logger.warning("Component review: %s", line)
+
+        problems = [e for e in report if e.get("status") in ("duplicate", "no_signal")]
+        advice = []
+        if any(e.get("method") == "seed" for e in problems):
+            advice.append("Merge the seeds that describe the same material, or re-draw them.")
+        if any(e.get("method") != "seed" for e in problems):
+            advice.append("Give the affected filled components a seed of their own, or try the other "
+                          "Unseeded fill option.")
+        if count:
+            advice.append(f"Consider reducing the component count to about {count['k_eff']}.")
+        msg = QtWidgets.QMessageBox(self.analysis_widget)
+        msg.setWindowTitle("Components that add nothing new")
+        msg.setIcon(QtWidgets.QMessageBox.Warning)
+        msg.setText("Some components may already be described by the others:")
+        msg.setInformativeText(
+            "\n".join(lines) + "\n\n" + " ".join(advice) + "\n\nThe seed window shows these seeds."
+        )
+        msg.addButton("Continue anyway", QtWidgets.QMessageBox.AcceptRole)
+        msg.addButton(QtWidgets.QMessageBox.Cancel)
+        msg.exec_()
+        clicked = msg.clickedButton()
+        return clicked is not None and msg.buttonRole(clicked) == QtWidgets.QMessageBox.AcceptRole
 
     def _sync_nnmf_backend_controls(self):
         """Enable or disable the NNMF backend selector and Performance-column

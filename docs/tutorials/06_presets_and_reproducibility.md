@@ -31,7 +31,7 @@ This preset is the best option for reproducing a full GUI analysis.
 
 ![Save and load the main analysis settings JSON preset](../assets/images/06_save_analysis_settings_json.png)
 
-Use **Save Preset** in the analysis/data area to write the main analysis settings JSON file. Use **Load Preset** to restore the saved setup later. Save the preset after the spectral axis, analysis settings, ROI rows, component labels, colors, and histogram levels are in the state you want to reproduce.
+Use **Save Preset** in the analysis/data area to write the main analysis settings JSON file. Use **Load Preset** to restore the saved setup later, or drag the preset `.json` file onto the HS-MOSAIC window. Save the preset after the spectral axis, analysis settings, ROI rows, component labels, colors, and histogram levels are in the state you want to reproduce.
 
 ## Example Preset Structure
 

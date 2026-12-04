@@ -34,11 +34,13 @@ The main JSON preset is the most complete snapshot of a GUI session. Save it wit
 
 ### Loading a preset
 
-Load the preset via **Load Preset** in the analysis panel. The GUI:
+Load the preset via **Load Preset** in the analysis panel or **File > Load preset…**, or drag the `.json` file onto the HS-MOSAIC window (the TIFF drop area or anywhere else in the window). The GUI:
 
 1. Restores all stored settings.
 2. Tries to reload the image from the stored `image_path`. If the path is stale (file moved or renamed), the rest of the preset still loads; the image must be opened manually.
 3. Checks whether the spectral axis length in the preset matches the loaded image. If not, a warning is shown.
+
+A JSON file that is not an HS-MOSAIC preset (for example a `wavelength.json`) is rejected with a warning and changes nothing. A stitching preset (saved in the **HS Image Stitching** tab) is recognised and loaded into that tab. While seeds are being built or an analysis runs, presets cannot be loaded; wait until it has finished.
 
 ### Dataset compatibility
 

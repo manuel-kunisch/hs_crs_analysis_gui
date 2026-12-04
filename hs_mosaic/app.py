@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import sys
+from pathlib import Path
 
 import numpy as np
 
@@ -22,6 +23,13 @@ from hs_mosaic.composite_image import CompositeImageViewWidget
 from hs_mosaic.widgets import analysis_manager, data_widgets
 from hs_mosaic.widgets.color_manager import ComponentColorManager
 from hs_mosaic.widgets.data_widgets import DataWidget
+from hs_mosaic.widgets.preset_files import (
+    accept_drop_as_copy,
+    dropped_file_kind,
+    first_supported_local_file,
+    preset_kind,
+    read_preset_json,
+)
 from hs_mosaic.widgets.scalebar import ScaleBar
 from hs_mosaic.widgets.spectral_axis import normalize_spectral_unit, spectral_axis_label
 
@@ -258,6 +266,11 @@ class MainApplication(QtWidgets.QMainWindow):
         # bind functionality to the load and save preset buttons
         self.data_handler.loader_widget.save_preset_button.clicked.connect(lambda boo: self.save_state())
         self.data_handler.loader_widget.load_preset_button.clicked.connect(lambda boo: self.load_state())
+        # Drag and drop: a preset dropped on the loader's drop zone, or a
+        # TIFF / preset dropped anywhere else in the window (see dropEvent).
+        self.data_handler.loader_widget.presetRequested.connect(self.load_state_from_path)
+        self.data_handler.loader_widget.file_drop_blocked = self._file_load_blocked
+        self.setAcceptDrops(True)
 
         # %% Initialization of objects done, now create the GUI
 
@@ -742,13 +755,79 @@ class MainApplication(QtWidgets.QMainWindow):
             json.dump(preset, f, indent=4)
         logger.info(f"Saved preset to {path}")
 
+    _BUSY_MESSAGE = "Wait until seed building or the analysis has finished before loading a preset."
+
+    def _file_load_blocked(self) -> bool:
+        """True while seeds are built or an analysis runs.
+
+        Seed building pumps the event loop (user input excluded, but OLE
+        drops and timers still run), so a file loaded then would replace the
+        data under the running seed loop.
+        """
+        am = self.analysis_manager
+        thread = getattr(am, "thread_analysis", None)
+        return bool(
+            getattr(am, "_seed_building", False)
+            or getattr(am, "_analysis_running", False)
+            or (thread is not None and thread.isRunning())
+        )
+
     def load_state(self):
+        if self._file_load_blocked():
+            QtWidgets.QMessageBox.information(self, "Load Preset", self._BUSY_MESSAGE)
+            return
         path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Load Preset", "", "JSON Files (*.json)")
         if not path:
             return
-        with open(path, "r") as f:
-            preset = json.load(f)
+        self.load_state_from_path(path)
 
+    def load_state_from_path(self, path: str) -> bool:
+        """Load a preset file the way File > Load preset does, without the dialog.
+
+        Used by the Load preset dialog and by drag and drop. A stitching
+        preset is handed to the stitch manager; any other JSON is rejected
+        before it changes the session. Returns True if a preset was applied.
+        """
+        name = os.path.basename(path)
+        if self._file_load_blocked():
+            logger.warning("Preset %s not loaded: seed building or analysis in progress.", path)
+            self.readout_label.setText(self._BUSY_MESSAGE)
+            return False
+        try:
+            preset = read_preset_json(path)
+        except (OSError, ValueError) as exc:
+            logger.warning("Could not read preset %s: %s", path, exc)
+            QtWidgets.QMessageBox.warning(
+                self, "Load Preset", f"Could not read the preset file\n{path}\n\n{exc}")
+            return False
+
+        kind = preset_kind(preset)
+        if kind == "stitch":
+            stitch_manager = self.data_handler.loader_widget.stitch_manager
+            if not stitch_manager.apply_preset(preset, path):
+                QtWidgets.QMessageBox.warning(
+                    self, "Load Preset", f"Could not apply the stitching preset {name}.\n\n"
+                                         f"{stitch_manager.status_lbl.text()}")
+                return False
+            logger.info("Loaded stitching preset from %s", path)
+            # The readout label, not statusBar().showMessage: a temporary
+            # message would hide the hover readout for its duration.
+            self.readout_label.setText(f"Loaded stitching preset {name}")
+            return True
+        if kind != "session":
+            logger.warning("Not an HS-MOSAIC preset, ignored: %s", path)
+            QtWidgets.QMessageBox.warning(
+                self, "Load Preset",
+                f"{name} is not an HS-MOSAIC preset.\n\n"
+                "Presets are the .json files written by File > Save preset.")
+            return False
+
+        self._apply_session_preset(preset, path)
+        logger.info("Loaded preset from %s", path)
+        self.readout_label.setText(f"Loaded preset {name}")
+        return True
+
+    def _apply_session_preset(self, preset: dict, path: str) -> None:
         # ---- ORDER MATTERS ----
         # 0) Component-colour palette. Apply BEFORE any colour-bearing state
         # (histograms, ROI colours, composite LUTs) so subsequent stages
@@ -988,6 +1067,55 @@ class MainApplication(QtWidgets.QMainWindow):
                     self.result_viewer_widget.update_label(int(k), v)  # update_label should fill custom_labels
                 except Exception:
                     pass
+
+    # ---- drag and drop: TIFF stacks and presets anywhere in the window ----
+    # Widgets with their own drop handling (the loader's drop zone, the
+    # stitching tile drop zone, pyqtgraph dock dragging) accept the drag
+    # first; everything else passes file drags up to the main window.
+    #
+    # Drops are accepted as a Copy (accept_drop_as_copy): a Shift-drag from
+    # Explorer proposes a Move, and accepting that makes Explorer delete the
+    # file. While seeds are built or an analysis runs, file drops are refused.
+    def _accept_file_drag(self, event) -> None:
+        if first_supported_local_file(event.mimeData()) is not None and not self._file_load_blocked():
+            accept_drop_as_copy(event)
+        else:
+            event.ignore()
+
+    def dragEnterEvent(self, event):
+        self._accept_file_drag(event)
+
+    def dragMoveEvent(self, event):
+        self._accept_file_drag(event)
+
+    def _is_on_stitch_page(self, pos) -> bool:
+        page = self.data_handler.loader_widget.stitch_manager.stitch_data_widget
+        child = self.childAt(pos)
+        return child is not None and (child is page or page.isAncestorOf(child))
+
+    def dropEvent(self, event):
+        path = first_supported_local_file(event.mimeData())
+        kind = dropped_file_kind(path)
+        if kind is None or self._file_load_blocked() or not accept_drop_as_copy(event):
+            event.ignore()
+            return
+        # Load after the drop returns: the drag source (e.g. Explorer) waits
+        # for this handler, and loading can take a while or open dialogs.
+        if kind == "preset":
+            QtCore.QTimer.singleShot(0, lambda: self.load_state_from_path(path))
+        elif self._is_on_stitch_page(event.pos()):
+            # A tile dropped on the stitching tab picks its folder, as the
+            # tab's own drop zone does, instead of replacing the main image.
+            stitch_manager = self.data_handler.loader_widget.stitch_manager
+            QtCore.QTimer.singleShot(0, lambda: stitch_manager.set_folder(Path(path).parent))
+        else:
+            QtCore.QTimer.singleShot(0, lambda: self._load_dropped_tiff(path))
+
+    def _load_dropped_tiff(self, path: str) -> None:
+        if self._file_load_blocked():
+            logger.warning("Dropped TIFF %s not loaded: seed building or analysis in progress.", path)
+            return
+        self.data_handler.loader_widget.load_tiff(path)
 
     def switch_section(self, index):
         self.stack_widget.setCurrentIndex(index)

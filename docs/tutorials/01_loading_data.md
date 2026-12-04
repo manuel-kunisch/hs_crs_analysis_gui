@@ -74,7 +74,7 @@ Alternative 4D layouts are allowed, but the user must select the correct axes in
 
 ## Loading A Single TIFF Stack
 
-Use the **Single HS Image** tab to load a TIFF file. A file can be opened from the file dialog or dragged onto the drop area.
+Use the **Single HS Image** tab to load a TIFF file. A file can be opened from the file dialog or dragged onto the drop area (or anywhere else in the window). A saved preset `.json` can be dropped (or picked by clicking the drop area) the same way to restore a whole session.
 
 After loading, the app will:
 

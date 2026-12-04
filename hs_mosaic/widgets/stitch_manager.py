@@ -302,13 +302,23 @@ class StitchManager(QtCore.QObject):
         bottom.addWidget(self.save_stitched_btn)
 
     # ---------------- drag/drop ----------------
+    @staticmethod
+    def _is_json_url(url) -> bool:
+        return url.toLocalFile().lower().endswith(".json")
+
     def _drag_enter(self, event):
-        if event.mimeData().hasUrls():
+        urls = event.mimeData().urls() if event.mimeData().hasUrls() else []
+        if urls and not self._is_json_url(urls[0]):
             event.acceptProposedAction()
+        else:
+            # A preset is not a tile: leave it to the main window, which
+            # loads stitch presets into this tab (load_state_from_path).
+            event.ignore()
 
     def _drop(self, event):
         urls = event.mimeData().urls()
-        if not urls:
+        if not urls or self._is_json_url(urls[0]):
+            event.ignore()
             return
 
         p = Path(urls[0].toLocalFile())
@@ -542,10 +552,20 @@ class StitchManager(QtCore.QObject):
         try:
             with open(path, "r", encoding="utf-8") as f:
                 d = json.load(f)
-            self.import_state(d)
-            self.status_lbl.setText(f"Loaded preset: {Path(path).name}")
         except Exception as e:
             self.status_lbl.setText(f"Load preset failed: {e}")
+            return
+        self.apply_preset(d, path)
+
+    def apply_preset(self, state: dict, path: str = "") -> bool:
+        """Apply already-parsed stitch preset settings (also used for dropped files)."""
+        try:
+            self.import_state(state)
+        except Exception as e:
+            self.status_lbl.setText(f"Load preset failed: {e}")
+            return False
+        self.status_lbl.setText(f"Loaded preset: {Path(path).name}" if path else "Loaded preset.")
+        return True
 
     def _save_stitched_image(self):
         path, _ = QtWidgets.QFileDialog.getSaveFileName(

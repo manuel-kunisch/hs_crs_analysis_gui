@@ -7,6 +7,20 @@ this project uses [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Drag and drop presets.** Drop a preset `.json` onto the TIFF drop area,
+  or anywhere else in the main window, and it loads exactly like
+  **File > Load preset…**. Clicking the drop area now also offers presets.
+  TIFF stacks can now also be dropped anywhere in the window, not only on the
+  drop area; on the **HS Image Stitching** tab a dropped tile selects its
+  folder, as that tab's own drop area does. A stitching preset is recognised
+  and loaded into the stitching tab. Any other JSON (for example a
+  `wavelength.json`) is rejected with a warning instead of being applied as a
+  preset; previously **Load preset…** applied it, which reset the palette
+  and performance settings to legacy defaults. Dropped files are always
+  taken as a copy, so a Shift-drag from Explorer cannot make Explorer delete
+  the file. While seeds are being built or an analysis runs, file drops and
+  **Load preset…** are refused until it has finished. Presets saved as UTF-8
+  by an editor now load the same everywhere.
 - **SVD-based seed-free NNMF starts.** With **Custom initialization** off, a
   new **Seed-free init** dropdown below it chooses between **Random** (the
   previous behavior and still the default), **NNDSVD**, **NNDSVDa** and

@@ -9,6 +9,7 @@ from tifffile import TiffFile, imread
 
 from hs_mosaic.widgets import stitch_functions as stitching
 from hs_mosaic.widgets.physical_units_manager import PhysicalUnitsManager
+from hs_mosaic.widgets.preset_files import accept_drop_as_copy, dropped_file_kind, first_supported_local_file
 from hs_mosaic.widgets.rolling_ball_correction import RollingBallCorrectionWidget, RollingBallCorrectionController
 from hs_mosaic.widgets.spectral_axis import normalize_spectral_unit
 from hs_mosaic.widgets.stitch_manager import StitchManager
@@ -17,6 +18,11 @@ logger = logging.getLogger('Data Manager')
 
 
 class ImageLoader(QtWidgets.QWidget):
+    # A preset JSON was dropped on (or browsed from) the drop zone. The main
+    # window owns preset loading (MainApplication.load_state_from_path), so
+    # the loader only reports the path.
+    presetRequested = QtCore.pyqtSignal(str)
+
     def __init__(self, update_img_callback: callable, parent: QtWidgets.QWidget):
         """
         Widget for loading images and performing basic operations on them
@@ -25,6 +31,9 @@ class ImageLoader(QtWidgets.QWidget):
             parent:
         """
         super().__init__(parent)
+        # Set by the main window: returns True while seeds are being built or
+        # an analysis runs, when a dropped file must not replace the data.
+        self.file_drop_blocked = lambda: False
         self.current_path = None
         self._raw_image = None  # store the raw image for reprocessing, e.g., rolling ball. None if not applicable
         self.wavelength_meta = None
@@ -46,13 +55,15 @@ class ImageLoader(QtWidgets.QWidget):
         data_h_layout = QtWidgets.QHBoxLayout()
 
         # Create drag & drop label
-        self.drag_label = QtWidgets.QLabel("📂  Drop a TIFF stack here — or click to browse")
+        self.drag_label = QtWidgets.QLabel("📂  Drop a TIFF stack or a preset (.json) here — or click to browse")
         self.drag_label.setObjectName("DragDropLabel")  # styled by the app theme
         self.drag_label.setAlignment(QtCore.Qt.AlignVCenter | QtCore.Qt.AlignHCenter)
         self.drag_label.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
         self.drag_label.setCursor(QtCore.Qt.PointingHandCursor)
         # add linebreaks to the label if the text is too long
         self.drag_label.setWordWrap(True)
+        # Last text that was not an error, restored after a valid drop.
+        self._drag_label_ok_text = self.drag_label.text()
 
         # Enable drag & drop
         self.drag_label.setAcceptDrops(True)
@@ -61,7 +72,7 @@ class ImageLoader(QtWidgets.QWidget):
         self.drag_label.dropEvent = self.drop_event
 
         # add ability to click the label which opens a file dialog
-        self.drag_label.mousePressEvent = self.load_image_from_file_dialog
+        self.drag_label.mousePressEvent = self.browse_tiff_or_preset
 
         # data_h_layout.addWidget(QtWidgets.QLabel("Data Path"), alignment=QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
         data_h_layout.addWidget(self.drag_label)
@@ -148,27 +159,52 @@ class ImageLoader(QtWidgets.QWidget):
             #     image_data = self.stitch_images(image_data)
 
     def load_image_from_file_dialog(self, *args):
-        # Open a file dialog to select a TIFF file
-        file_dialog = QtWidgets.QFileDialog()
-        file_path, _ = file_dialog.getOpenFileName(self, "Open TIFF File", "", "TIFF Files (*.tif *.tiff)")
+        # File > Open TIFF… (TIFF filter only)
+        file_path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open TIFF File", "", "TIFF Files (*.tif *.tiff)")
+        self._open_selected_file(file_path)
 
-        # Check if a file was selected
-        if file_path:
-            # Load the image using the loader class
-            image_data = self.load_tiff(file_path)
+    def browse_tiff_or_preset(self, *args):
+        # Clicking the drop zone offers what it accepts: a TIFF stack or a preset.
+        file_path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Open TIFF stack or preset", "",
+            "TIFF stacks or presets (*.tif *.tiff *.json);;TIFF stacks (*.tif *.tiff);;Presets (*.json)")
+        self._open_selected_file(file_path)
+
+    def _open_selected_file(self, file_path: str) -> None:
+        # Route by extension, so a .json forced through the TIFF dialog loads
+        # as a preset instead of failing inside tifffile.
+        kind = dropped_file_kind(file_path)
+        if kind == "tiff":
+            self.load_tiff(file_path)
+        elif kind == "preset":
+            self.presetRequested.emit(file_path)
 
     def drag_enter_event(self, event):
-        if event.mimeData().hasUrls():
-            event.acceptProposedAction()
+        if event.mimeData().hasUrls() and not self.file_drop_blocked():
+            accept_drop_as_copy(event)
+        else:
+            event.ignore()
 
     def drop_event(self, event):
         mime_data = event.mimeData()
-        if mime_data.hasUrls():
-            file_path = mime_data.urls()[0].toLocalFile()
-            if file_path.lower().endswith(('.tif', '.tiff')):
-                self.load_tiff(file_path)
-            else:
-                self.drag_label.setText("❌ Invalid File Type")
+        if not mime_data.hasUrls() or self.file_drop_blocked():
+            event.ignore()
+            return
+        file_path = first_supported_local_file(mime_data)
+        kind = dropped_file_kind(file_path)
+        if kind is None:
+            event.ignore()
+            self.drag_label.setText("❌ Invalid file type — drop a TIFF stack (.tif/.tiff) or a preset (.json)")
+            return
+        if not accept_drop_as_copy(event):
+            return
+        self.drag_label.setText(self._drag_label_ok_text)  # clear an earlier error
+        # Load after the drop returns: the drag source (e.g. Explorer) waits
+        # for this handler, and loading can take a while or open dialogs.
+        if kind == "tiff":
+            QtCore.QTimer.singleShot(0, lambda: self.load_tiff(file_path))
+        else:
+            QtCore.QTimer.singleShot(0, lambda: self.presetRequested.emit(file_path))
 
 
     def load_tiff(self, fpath):
@@ -176,7 +212,8 @@ class ImageLoader(QtWidgets.QWidget):
         self.try_load_wavelength_json(os.path.dirname(fpath))
         image = self._prepare_loaded_tiff_dtype(imread(fpath), fpath)
         self._apply_tiff_pixel_size_metadata(fpath)
-        self.drag_label.setText(f"✔ Loaded: {fpath.split('/')[-1]}")
+        self._drag_label_ok_text = f"✔ Loaded: {fpath.split('/')[-1]}"
+        self.drag_label.setText(self._drag_label_ok_text)
         logger.info(f"Loaded image from {fpath}")
 
         self.current_path = fpath

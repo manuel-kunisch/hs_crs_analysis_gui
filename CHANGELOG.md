@@ -21,6 +21,13 @@ this project uses [Semantic Versioning](https://semver.org/).
   the file. While seeds are being built or an analysis runs, file drops and
   **Load preset…** are refused until it has finished. Presets saved as UTF-8
   by an editor now load the same everywhere.
+- **Drag and drop spectra into the ROI manager.** Spectrum files (`.csv`,
+  `.txt`, `.asc`) and result-viewer `.preset` files dropped on the ROI table
+  or the **Seed spectra** plot are imported exactly like **Import > Spectra
+  from file…** and **Import > LUT + spectra preset…**. Several files can be
+  dropped at once. Drops are taken as a copy and refused while seeds are
+  being built or an analysis runs; TIFF stacks and session presets dropped
+  there still load in the main window.
 - **SVD-based seed-free NNMF starts.** With **Custom initialization** off, a
   new **Seed-free init** dropdown below it chooses between **Random** (the
   previous behavior and still the default), **NNDSVD**, **NNDSVDa** and
@@ -57,7 +64,52 @@ this project uses [Semantic Versioning](https://semver.org/).
   automatically filled components when the component count exceeds the
   data's effective rank (the Diagnostics estimate).
 
+### Changed
+- **No interpolation on an axis of channel labels.** With a *Custom /
+  Manual* spectral axis made of channel labels (filter channels, dyes) or
+  of plain channel indices, imported spectra are matched to the channels
+  instead of interpolated: by channel label, by
+  channel value (one row per channel, any order), by channel number on a
+  labels-only axis (**Spectrum Matched by Channel Number** warning), or, as
+  a last resort, in file order (**Spectrum Matched by Channel Order**
+  warning). A label file may list extra channels, which are left out;
+  otherwise a file whose row count differs from the channel count is
+  refused. Calculated axes, and custom axes of numbers only (e.g. 800,
+  900, 950 nm), are interpolated and extrapolated as before; a file whose
+  axis does not overlap the image axis at all is now refused instead of
+  being clamped to its edge values.
+- **Imported spectra follow axis changes safely.** When the spectral axis or
+  its labels change after an import, a spectrum matched by label or value
+  is never silently re-ordered: on an axis of channel labels with the same
+  channel count it keeps its per-channel values (**Imported Spectrum Kept** warning,
+  shown once until the match is confirmed again); when it can't be put on
+  the axis at all (another channel count, or no overlap with a calculated
+  axis) it stops acting as an H seed (**Imported Spectra Don't Fit the
+  Axis** warning) instead of breaking seed building, and acts as one again
+  once the axis fits. A seed switched off by hand stays off.
+
 ### Fixed
+- **Spectra exported with custom channel labels import again.** A spectrum
+  CSV whose first column holds channel labels (as **Export spectrum as
+  CSV…** writes them on a labelled axis, e.g. `470/40 - 525/50`) was read as
+  all-NaN, so the seed row and everything computed from it was meaningless.
+  Such rows are now matched to the channels by label. The CSV reader also
+  keeps the first data row of a file without a header, recognises header
+  rows with numeric column names (pandas `Wavenumber,0,1`), keeps channel
+  labels that start with `#`, reads UTF-8 and locale-encoded files, names
+  single-spectrum rows after the file instead of `rel. Intensity (a.u.)`,
+  accepts upper-case extensions, and reports malformed files with the
+  offending line instead of loading NaN.
+- **CSV exports with channel labels or component names outside the Windows
+  code page** (e.g. `λ`, `→`) no longer fail: spectrum, H-component and seed
+  CSVs are written as UTF-8. Spectrum and H-component CSVs carry a BOM, so
+  Excel still shows `ä`, `µ` and `–` correctly.
+- **A `.preset` whose spectra don't fit the image no longer deletes ROIs
+  first.** **LUTs + ROIs** now checks the spectra before asking to delete
+  the existing rows; if they can't be put on the axis, only the LUTs are
+  applied, and a channel-number or channel-order warning comes before that
+  question. An unreadable `.preset` shows a warning instead of an error, and
+  one without a `seeds` line no longer fails.
 - **Show Seeds no longer shows unused seeds.** For a seed-free (random) result
   it used to overlay the ROI/table seeds even though the run never used them;
   it now shows the actual start. Unchecking it no longer logs an IndexError.

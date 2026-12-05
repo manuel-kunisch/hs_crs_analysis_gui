@@ -36,10 +36,10 @@ The number of points always equals the number of image channels. What the GUI do
 
 Use this when the channel positions are not described by a single scan range, for example an irregular set of wavelengths or named fluorophore channels. Here you provide the values **per channel**, by loading them (a `wavelength.json`, see below) or entering them manually. A custom axis carries:
 
-- **numeric values**, such as `720, 740, 760`, used as the x-axis positions in spectral plots and for resampling loaded reference spectra. The **Unit** (cm⁻¹ or nm) labels these numbers.
+- **numeric values**, such as `720, 740, 760`, used as the x-axis positions in spectral plots and as the spectral positions that loaded reference spectra are interpolated onto (as on a calculated axis). The **Unit** (cm⁻¹ or nm) labels these numbers.
 - **text labels**, such as `DAPI, FITC, Cy5`, shown as channel labels.
 
-Numeric values and text labels can be combined: with both present, the plot shows the text labels while still using the numeric positions for interpolation (important when loading external reference spectra). If **only** text labels are provided (no numeric values), the internal axis falls back to channel index and the Unit is forced to **Index**.
+Numeric values and text labels can be combined: with both present, the plot shows the text labels while still using the numeric positions. As soon as labels are present, the channels count as named channels: loaded reference spectra are matched to them by label or by value, not interpolated. If **only** text labels are provided (no numeric values), the internal axis falls back to channel index and the Unit is forced to **Index**.
 
 ### Combination summary
 
@@ -93,7 +93,7 @@ The number of values or labels must match the number of spectral channels in the
 }
 ```
 
-This creates a channel-index x-axis and uses the labels for display. If external reference spectra need to be loaded and resampled later, also provide numeric `custom_values`.
+This creates a channel-index x-axis and uses the labels for display. External reference spectra for such an axis should carry the same channel labels in their first column (as **Export spectrum as CSV…** writes them); see [Common Mistakes](#common-mistakes).
 
 ### Example: values and labels combined
 
@@ -168,11 +168,13 @@ If the loaded preset was saved for a different dataset with a different channel 
 
 ## Interpolation for Loaded Spectra
 
-When reference spectra are loaded from `.txt`, `.asc`, or `.csv` files, the loader re-samples them onto the current image spectral axis by linear interpolation. This means:
+When reference spectra are loaded from `.txt`, `.asc`, or `.csv` files onto a **calculated** axis or a **custom axis of numbers only** (e.g. `800, 900, 950` nm), the loader re-samples them onto the current image spectral axis by linear interpolation. This means:
 
 - the loaded file can have any sampling; the GUI handles axis conversion,
 - if the file axis is shorter than the image axis, the loader extrapolates at the edges and logs a warning,
-- providing numeric `custom_values` (not just labels) is important if external spectra will be loaded and resampled.
+- a file whose axis does not overlap the image axis at all is refused.
+
+On a **custom** axis with **channel labels**, or with no custom points (plain channel indices), nothing is interpolated: the channels are named channels, not spectral positions. Rows are matched to the image channels by channel label, by channel value (one row per channel), by channel number on a labels-only axis (with a warning), or, as a last resort, in file order (with a warning). A label file may list extra channels, which are left out; otherwise a file whose number of rows differs from the number of channels is refused. See [Matching the spectral axis](../tutorials/03a_loading_custom_seed_spectra.md#matching-the-spectral-axis) for the details.
 
 ---
 
@@ -184,4 +186,4 @@ When reference spectra are loaded from `.txt`, `.asc`, or `.csv` files, the load
 
 **Invalid JSON**: trailing commas and unquoted keys are not valid JSON. Use a JSON validator before placing the file.
 
-**Labels-only axis with external spectra**: if only text labels are given and no numeric values, the GUI cannot interpolate loaded reference spectra onto the axis. Provide `custom_values` as well.
+**Labels-only axis with external spectra**: a labels-only axis is not interpolated. Load reference spectra whose first column holds the same channel labels (as **Export spectrum as CSV…** writes them) Channel numbers `0, 1, 2, ...` and anything else with the right number of rows are also accepted, but with a warning, because nothing in such a file confirms which channel is which.

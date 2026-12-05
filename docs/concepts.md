@@ -90,7 +90,7 @@ Spectra do not have to come from image ROIs. The GUI also accepts:
 - **Loaded spectra**: `.txt`, `.asc`, or `.csv` files with two columns (axis, intensity). Multi-column CSV files can load several spectra at once.
 - **Gaussian resonance models**: define a resonance center and half-width; the GUI generates a Gaussian-shaped spectrum for that component.
 
-Loaded spectra are re-sampled to the current image spectral axis by linear interpolation before analysis. The seed actually used is therefore the interpolated spectrum, not the raw file data.
+Loaded spectra are re-sampled to the current image spectral axis by linear interpolation before analysis. The seed actually used is therefore the interpolated spectrum, not the raw file data. On a custom axis of channel labels (or plain channel indices), such as filter channels, nothing is interpolated: the file's rows are matched to the channels by label, by value, or in file order (see [Matching the spectral axis](tutorials/03a_loading_custom_seed_spectra.md#matching-the-spectral-axis)).
 
 Gaussian models create a dummy ROI row for the relevant component and are useful when the approximate peak position and width of a resonance are known but no reference measurement is available.
 

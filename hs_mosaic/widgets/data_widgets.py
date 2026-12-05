@@ -240,7 +240,7 @@ class DataWidget(QtWidgets.QWidget):
     def set_spectral_axis_labels(self, labels):
         self.raman_raw_image_view.set_axis_labels(labels)
         self.roi_manager.roi_plotter.set_axis_labels(labels)
-        self.roi_manager.axis_labels = None if labels is None else [str(label) for label in labels]
+        self.roi_manager.set_axis_labels(labels)
         if self.roi_avg_plot_wid is not None:
             self.roi_avg_plot_wid.setLabel(
                 'bottom',
@@ -1326,6 +1326,16 @@ class WavenumberWidget(QtWidgets.QWidget):
 
     def has_custom_source_data(self) -> bool:
         return self.custom_wavenumbers is not None or self.custom_axis_labels is not None
+
+    def has_discrete_channels(self) -> bool:
+        """Whether the axis is a set of named channels rather than spectral positions.
+
+        True for a Custom / Manual axis with channel labels, or with no custom
+        points at all (plain channel indices). A custom axis of numbers only
+        (e.g. 800, 900, 950 nm) is a real spectral axis, like a calculated one.
+        """
+        return self.is_custom_source_active() and (
+            self.custom_axis_labels is not None or self.custom_wavenumbers is None)
 
     def _unit_combo_index(self, unit: str | None) -> int:
         wanted = normalize_spectral_unit(unit)

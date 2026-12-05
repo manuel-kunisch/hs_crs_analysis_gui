@@ -270,6 +270,8 @@ class MainApplication(QtWidgets.QMainWindow):
         # TIFF / preset dropped anywhere else in the window (see dropEvent).
         self.data_handler.loader_widget.presetRequested.connect(self.load_state_from_path)
         self.data_handler.loader_widget.file_drop_blocked = self._file_load_blocked
+        # spectrum / .preset files dropped on the ROI manager's docks
+        self.data_widget.roi_manager.file_drop_blocked = self._file_load_blocked
         self.setAcceptDrops(True)
 
         # %% Initialization of objects done, now create the GUI
@@ -500,6 +502,12 @@ class MainApplication(QtWidgets.QMainWindow):
     def update_wavenum_changed(self, wavenumbers):
         logger.info('wavenumbers changeds')
         logger.debug(wavenumbers)
+        # A custom axis of channel labels or plain channel indices is discrete:
+        # imported spectra are matched to its channels instead of interpolated
+        # (a custom axis of numbers only is interpolated like a calculated one).
+        # Set it before the updates below, which put imported spectra on the new axis.
+        self.data_widget.roi_manager.spectral_axis_is_discrete = \
+            self.data_handler.wavenumber_widget.has_discrete_channels()
         self.data_widget.update_wavenumbers(wavenumbers)
         self.analysis_manager.update_wavenumbers(wavenumbers)
         self.result_viewer_widget.update_wavenumbers(wavenumbers)

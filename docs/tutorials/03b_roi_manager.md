@@ -52,7 +52,7 @@ The older spatial-clustering **Suggest ROIs** method is now deprecated and no lo
 
 `Load Spectrum from File`
 
-Loads external spectra from CSV, TXT, or ASC files. Loaded spectra appear as dummy ROI rows because they carry spectral information without a drawn image ROI.
+Loads external spectra from CSV, TXT, or ASC files (**Import > Spectra from file…**, or drag the files onto the ROI table or the **Seed spectra** plot). Loaded spectra appear as dummy ROI rows because they carry spectral information without a drawn image ROI. On a custom spectral axis they are matched to the channels instead of interpolated; see [Matching the spectral axis](03a_loading_custom_seed_spectra.md#matching-the-spectral-axis).
 
 <a id="load-lookup-table-and-spectra-preset"></a>
 
@@ -71,7 +71,9 @@ When the preset is loaded, the GUI asks how it should be applied:
 
 Use `LUTs Only` when you already have the correct ROI/component setup and only want to reuse the visual style. Use `LUTs + ROIs` when the preset should also transfer spectral seeds into the ROI Manager.
 
-Spectra loaded from a `.preset` enter the table as **fixed dummy seeds** — they do not depend on any drawn region in the current image. If the saved spectral axis differs from the axis of the currently loaded dataset, the spectra are interpolated (and extrapolated at the edges) onto the current axis, so the same `.preset` can be reused across acquisitions with slightly different spectral windows.
+Spectra loaded from a `.preset` enter the table as **fixed dummy seeds** — they do not depend on any drawn region in the current image. If the saved spectral axis differs from the axis of the currently loaded dataset, the spectra are interpolated (and extrapolated at the edges) onto the current axis, so the same `.preset` can be reused across acquisitions with slightly different spectral windows. On a custom axis of channel labels they are matched to the channels instead, as described in [Matching the spectral axis](03a_loading_custom_seed_spectra.md#matching-the-spectral-axis). If the spectra cannot be put on the current axis, only the LUTs are applied and existing ROIs are left untouched.
+
+A `.preset` file can also be dragged onto the ROI table or the **Seed spectra** plot.
 
 `Palette`
 

@@ -138,7 +138,7 @@ After you have a finalized analysis on a representative field of view (colors lo
 - the spectra in use (Results or Seeds, selectable via the mode dropdown),
 - the spectral axis at save time.
 
-On the next field of view of the same sample, load it from the ROI Manager via **Load Lookup Table and Spectra Preset** → **LUTs + ROIs**. The spectra come back as **fixed dummy seeds** (no ROI dependence) and are interpolated onto the new dataset's spectral axis if it differs. Run fixed-H NNLS (spectra locked, only the maps are fitted) or seeded NNMF and the new FOV is analysed against the exact same set of component spectra as the reference — which is what makes results visually and quantitatively comparable.
+On the next field of view of the same sample, load it from the ROI Manager via **Load Lookup Table and Spectra Preset** → **LUTs + ROIs**. The spectra come back as **fixed dummy seeds** (no ROI dependence) and are interpolated onto the new dataset's spectral axis if it differs (on a custom axis of channel labels they are matched to the channels instead; see [Matching the spectral axis](tutorials/03a_loading_custom_seed_spectra.md#matching-the-spectral-axis)). Run fixed-H NNLS (spectra locked, only the maps are fitted) or seeded NNMF and the new FOV is analysed against the exact same set of component spectra as the reference — which is what makes results visually and quantitatively comparable.
 
 Analysis settings (solver, backend, iteration limits, fixed-H mode) are **not** in the `.preset` — they live in the main JSON application preset.
 

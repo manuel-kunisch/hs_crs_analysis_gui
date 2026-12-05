@@ -4715,7 +4715,9 @@ class SeedWidget(QtWidgets.QWidget):
         csv_path.replace('W_seeds', 'H_seeds')
         H = np.vstack((self.wavenumbers, self.seed_H)).T
         header = spectral_csv_header(self.spectral_units) + ', ' + ', '.join([str(self.get_label(i)) for i in range(self.seed_H.shape[0])])
-        np.savetxt(csv_path, H, delimiter=',', header=header)
+        # UTF-8: component names may hold characters the locale code page can't encode
+        # (no BOM, so np.loadtxt still sees the '#' header line as a comment)
+        np.savetxt(csv_path, H, delimiter=',', header=header, encoding="utf-8")
         logger.info(f'Saved seeds to {file_path} and {csv_path}')
 
 

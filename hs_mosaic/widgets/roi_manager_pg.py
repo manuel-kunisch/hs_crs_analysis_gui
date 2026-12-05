@@ -1,5 +1,7 @@
 import logging
+import os
 import sys
+import weakref
 from dataclasses import dataclass, replace as dc_replace
 
 import numpy as np
@@ -13,14 +15,20 @@ from scipy.cluster.hierarchy import linkage, fcluster
 from hs_mosaic.composite_image import max_dtype_val, CompositeImageViewWidget as ci
 from hs_mosaic.widgets import theme
 from hs_mosaic.widgets.custom_pyqt_objects import ImageViewYX
+from hs_mosaic.widgets.file_drop_dock import FileDropDock
 from hs_mosaic.widgets.hs_image_view import ColorButton
-from hs_mosaic.widgets.spectrum_loader import SpectrumLoader
+from hs_mosaic.widgets.spectrum_loader import SPECTRUM_FILE_EXTENSIONS, UNCONFIRMED_MAPPINGS, SpectrumLoader
 from hs_mosaic.widgets.spectral_axis import normalize_spectral_unit, spectral_axis_label, spectral_csv_header
 from hs_mosaic.widgets.vca import extract_endmember_spectra
 from hs_mosaic.widgets.unmixing_diagnostics import purify_spectrum, separability
 from hs_mosaic.widgets.unmixing_diagnostics_dialog import apply_badge, separability_badge
 
 logger = logging.getLogger('ROI Manager')
+
+# LUT + spectra presets saved from the result viewer (Import > LUT + spectra preset).
+LUT_PRESET_EXTENSIONS = (".preset",)
+# Files the ROI manager's docks take by drag and drop: the Import menu's two kinds.
+DROPPABLE_EXTENSIONS = SPECTRUM_FILE_EXTENSIONS + LUT_PRESET_EXTENSIONS
 
 
 @dataclass(slots=True)
@@ -75,6 +83,14 @@ class ROIManager(QtCore.QObject):
         self.image_view = image_view
         self.spectral_units = "cm⁻¹"
         self.axis_labels = None
+        # True while the spectral axis is made of channel labels or plain
+        # channel indices (custom axis without numeric values): imported
+        # spectra are then matched to the channels, never interpolated.
+        self.spectral_axis_is_discrete = False
+        # Axis changes: imported spectra to report once the update is done
+        # (see _refit_loaded_spectra / _check_imported_spectra_fit).
+        self._imported_spectra_to_warn: dict = {}
+        self._imported_spectra_check_pending = False
         self.rois = []  # list that stores each roi object sorted by index
         self.gaussian_specs_by_component: dict[int, list[tuple[float, float, float]]] = {}
         self.roi_region_change_signals = {}
@@ -115,7 +131,11 @@ class ROIManager(QtCore.QObject):
         # rarely-used columns are hidden — their widgets keep existing so all
         # state import/export and per-row logic is unchanged. The hidden
         # controls are surfaced through the inspector panel + context menu.
-        self.roi_table_dock = Dock("Seed ROIs", size=(810, 500))
+        # Both ROI-manager docks take spectrum files and LUT/spectra .preset
+        # files dropped from the file manager (same as the Import menu). The
+        # app replaces file_drop_blocked while seeds are built or a run is busy.
+        self.file_drop_blocked = lambda: False
+        self.roi_table_dock = FileDropDock("Seed ROIs", size=(810, 500), drop_extensions=DROPPABLE_EXTENSIONS)
         self.roi_table = QtWidgets.QTableWidget()
         cols = ['Name', 'Color', 'Resonance', 'Background', 'Subtract', 'Scale', 'Offset', 'Gaussian σ', 'Export',
                 'ROI Shape', 'Live Update', 'Plot', 'Show', 'Remove']
@@ -252,10 +272,18 @@ class ROIManager(QtCore.QObject):
         self._sync_inspector(None)
 
         # %% ROI plot
-        self.roi_plot_dock= Dock("Seed spectra", size=(320, 240), closable=False)
+        self.roi_plot_dock = FileDropDock("Seed spectra", size=(320, 240), closable=False,
+                                          drop_extensions=DROPPABLE_EXTENSIONS)
         self.roi_plot_dock.setStretch(320, 240)
         self.roi_plotter = ROIPlotter(self)
         self.roi_plot_dock.addWidget(self.roi_plotter)
+        # The docks reach back through a weak reference: a closure over self
+        # would tie the docks and this manager into a reference cycle, leaving
+        # their destruction to Python's garbage collector instead of Qt.
+        manager_ref = weakref.ref(self)
+        for dock in (self.roi_table_dock, self.roi_plot_dock):
+            dock.file_drop_blocked = lambda ref=manager_ref: ref() is None or bool(ref().file_drop_blocked())
+            dock.filesDropped.connect(self.import_dropped_files)
 
     # ------------------------------------------------------------------
     # Inspector panel: fine-tuning controls for the selected row.
@@ -568,28 +596,146 @@ class ROIManager(QtCore.QObject):
 
     def update_wavenumbers(self, wavenumbers):
         self.wavenumbers = wavenumbers
-        # update the loaded spectra to the new wavenumbers
+        self._refit_loaded_spectra()
+
+    def set_axis_labels(self, labels):
+        """Store the spectral axis' custom channel labels (None = no labels).
+
+        Spectra imported from files are put on the axis again, because
+        label files are matched to the channels by these labels.
+        """
+        self.axis_labels = None if labels is None else [str(label) for label in labels]
+        if self.spectrum_loaders:
+            self._refit_loaded_spectra()
+
+    def _refit_loaded_spectra(self):
+        """Put spectra imported from files on the current spectral axis again.
+
+        Runs on every axis change. The app sets the new axis values before the
+        new labels, so this can briefly see a mix of both; nothing here is
+        final until ``_check_imported_spectra_fit`` runs after the update.
+
+        * A spectrum whose channels were confirmed (by label, value or
+          interpolation) but could now only be placed by channel number or
+          file order, or not at all on a custom axis, keeps its current values
+          while the channel count is unchanged: the image's channels did not
+          move, only their description did. The user is told once, until a
+          later axis confirms the match again.
+        * A spectrum placed newly by channel number or file order (the
+          channel count changed) is warned about like an import.
+        * A spectrum that cannot be put on the axis otherwise (another
+          channel count, or no overlap with a calculated axis) keeps its values
+          but the check afterwards turns its H seed off, and on again once it
+          fits.
+
+        The last refit of an update decides what is reported, so the brief
+        mix of new values and old labels never produces a warning.
+        """
+        groups: dict[int, tuple[SpectrumLoader, list]] = {}
         for roi_id, (spec, index) in self.spectrum_loaders.items():
-            dummy_roi = self.rois[self.roi_id_idx[roi_id]]
+            row = self.roi_id_idx.get(roi_id)
+            if row is None:
+                continue
+            groups.setdefault(id(spec), (spec, []))[1].append((self.rois[row], index))
 
-            # Update the target wavenumbers on the shared loader object
-            spec.update_wavenumbers(wavenumbers)
+        n_channels = None if self.wavenumbers is None else int(np.size(self.wavenumbers))
+        for key, (spec, members) in groups.items():
+            name = getattr(members[0][0], "label", "") or "imported spectrum"
+            previous_mapping, previous_spectra = spec.mapping, spec.target_spectra
+            confirmed_before = previous_mapping is not None and previous_mapping not in UNCONFIRMED_MAPPINGS
+            same_length = bool(previous_spectra) and len(previous_spectra[0]) == n_channels
+            spec.update_target_axis(self.wavenumbers, self.axis_labels, self.spectral_axis_is_discrete)
+            self._imported_spectra_to_warn.pop(key, None)
+            spec.unfit_reason = None
+            try:
+                spec.prepare_spectrum()
+            except ValueError as exc:
+                logger.info("Imported spectrum '%s' does not fit the spectral axis (yet): %s", name, exc)
+                spec.mapping, spec.target_spectra = previous_mapping, previous_spectra
+                if confirmed_before and same_length and self.spectral_axis_is_discrete:
+                    reason = str(exc).rstrip(".")
+                    self._queue_kept_warning(key, spec, name, reason[:1].lower() + reason[1:])
+                else:
+                    spec.unfit_reason = str(exc)
+                continue
 
-            # Prepare spectrum for ALL components in this file (populates spec.target_spectra)
-            spec.prepare_spectrum()
+            if spec.mapping not in UNCONFIRMED_MAPPINGS:
+                spec.kept_warned = False
+            elif confirmed_before:
+                if same_length:
+                    note = spec.position_note
+                    spec.mapping, spec.target_spectra = previous_mapping, previous_spectra
+                    self._queue_kept_warning(key, spec, name, note)
+                    continue
+                spec.kept_warned = False
+                self._imported_spectra_to_warn[key] = (spec, name, "reordered", None)
 
-            # 2. Get the correct spectrum data for this specific ROI
-            # spectrum is the list of arrays (spec.target_spectra)
-            # We use the stored 'index' to get the correct component's array
-            spectrum_data = spec.target_spectra[index]
+            for roi, index in members:
+                roi.update_spectrum(spec.target_spectra[index])
 
-            # 3. Update the DummyROI with its specific data
-            dummy_roi.update_spectrum(spectrum_data)
-
+        self._schedule_imported_spectra_check()
         try:
             self.replot_all_rois()
         except Exception as e:
             logger.error(f"Error while replotting ROIs after wavenumber update: {e}. Data must still be updated")
+
+    def _queue_kept_warning(self, key, spec, name, note):
+        """Report once that a spectrum keeps its per-channel values (until it is confirmed again)."""
+        if not getattr(spec, "kept_warned", False):
+            self._imported_spectra_to_warn[key] = (spec, name, "kept", note)
+
+    def _schedule_imported_spectra_check(self):
+        if self.spectrum_loaders and not self._imported_spectra_check_pending:
+            self._imported_spectra_check_pending = True
+            QtCore.QTimer.singleShot(0, self._check_imported_spectra_fit)
+
+    def _check_imported_spectra_fit(self):
+        """After an axis update: switch off seeds that no longer fit, and tell the user once."""
+        self._imported_spectra_check_pending = False
+        n_channels = None if self.wavenumbers is None else int(np.size(self.wavenumbers))
+        switched_off, switched_on = [], []
+        for roi_id, (spec, index) in list(self.spectrum_loaders.items()):
+            row = self.roi_id_idx.get(roi_id)
+            if row is None:
+                continue
+            roi = self.rois[row]
+            reason = getattr(spec, "unfit_reason", None)
+            fits = reason is None and n_channels is not None and np.size(roi.spectrum_data) == n_channels
+            if not fits and getattr(roi, "seed_H_enabled", True):
+                self.set_row_seed_enabled(row, False, by_axis=True)
+                switched_off.append((roi.label, reason))
+            elif fits and getattr(roi, "seed_off_for_axis", False):
+                self.set_row_seed_enabled(row, True, by_axis=True)
+                switched_on.append(roi.label)
+
+        pending, self._imported_spectra_to_warn = self._imported_spectra_to_warn, {}
+        live_loaders = {id(spec) for spec, _ in self.spectrum_loaders.values()}
+        for key, (spec, name, kind, note) in pending.items():
+            if key not in live_loaders:
+                continue
+            if kind == "reordered":
+                self._warn_if_matched_by_channel_order(spec, name)
+            else:
+                spec.kept_warned = True
+                QtWidgets.QMessageBox.warning(
+                    None,
+                    "Imported Spectrum Kept",
+                    f"{name}: after the spectral-axis change, {note}.\n\n"
+                    "The row keeps the values it had on each channel. Check them, or import "
+                    "the file again if the image's channels changed.",
+                )
+        if switched_off:
+            lines = "\n".join(f"• {label}" + (f": {reason}" if reason else "") for label, reason in switched_off)
+            QtWidgets.QMessageBox.warning(
+                None,
+                "Imported Spectra Don't Fit the Axis",
+                "These imported spectra could not be put on the current spectral axis "
+                f"({n_channels} channels):\n\n{lines}\n\n"
+                "Their rows no longer act as H seeds. They do again if the axis fits them again "
+                "during this session; otherwise import the files again.",
+            )
+        if switched_on:
+            logger.info("Imported spectra fit the axis again; H seeds back on: %s", ", ".join(switched_on))
 
     def eventFilter(self, watched, event):
         """
@@ -2980,32 +3126,48 @@ class ROIManager(QtCore.QObject):
                                                              "Spectrum Files (*.txt *.asc *.csv)")
         if not file_name:
             return  # Cancelled
+        self.import_spectrum_file(file_name)
 
-        # Initialize loader and load all spectra
-        spec_loader = SpectrumLoader(target_wavenumbers=self.wavenumbers)
+    def import_spectrum_file(self, file_name: str) -> bool:
+        """Add the spectra in a .csv / .txt / .asc file as seed rows.
+
+        Used by Import > Spectra from file and by spectrum files dropped on the
+        ROI manager. The spectra are put on the image's spectral axis (see
+        ``SpectrumLoader``): matched to the channels on an axis of channel
+        labels or indices, interpolated on an axis of spectral positions
+        (calculated, or custom numbers). When the channels can only be
+        taken in file order, the user is warned. Each spectrum becomes one
+        row, after asking for its component. Returns True if a row was added.
+        """
+        spec_loader = SpectrumLoader(target_wavenumbers=self.wavenumbers, target_labels=self.axis_labels,
+                                     discrete_axis=self.spectral_axis_is_discrete)
         try:
             spec_loader.load_spectrum(file_name)
-            spec_loader.prepare_spectrum()
         except Exception as exc:
-            logger.exception("Failed to load spectrum file %s", file_name)
+            if isinstance(exc, (OSError, ValueError)):
+                logger.warning("Failed to load spectrum file %s: %s", file_name, exc)
+            else:
+                logger.exception("Failed to load spectrum file %s", file_name)
             QtWidgets.QMessageBox.warning(
                 None,
                 "Spectrum Load Failed",
-                f"Could not load spectrum file:\n{file_name}\n\n{exc}",
+                f"Could not load spectrum file:\n{os.path.normpath(file_name)}\n\n{exc}",
             )
-            return
+            return False
 
         # check if more than one spectrum is loaded
         if len(spec_loader.target_spectra) == 0:
             logger.warning("No spectra loaded from file.")
-            return
-        elif len(spec_loader.target_spectra) > 1:
+            return False
+        self._warn_if_matched_by_channel_order(spec_loader, os.path.basename(file_name))
+        if len(spec_loader.target_spectra) > 1:
             # inform user in dialog
             QtWidgets.QMessageBox.information(None, "Multiple Spectra Loaded",
                                                 f"{len(spec_loader.target_spectra)} spectra loaded from file.\n"
                                                 f"Please define the component number for each spectrum.")
 
         # Iterate over the loaded spectra and create an ROI for each one
+        added = False
         for i in range(len(spec_loader.target_spectra)):
             component_number = self.component_prompt()
             if component_number is None:
@@ -3013,6 +3175,36 @@ class ROIManager(QtCore.QObject):
 
             # Call the preparation function, passing the specific index 'i'
             self.prepare_roi_from_external_spectrum(spec_loader, component_number, index=i)
+            added = True
+        return added
+
+    def _warn_if_matched_by_channel_order(self, spec_loader: SpectrumLoader, source_name: str) -> None:
+        """Warn when nothing in the file confirmed which channel each value belongs to.
+
+        That is the case when the rows were placed by channel number on a
+        labels-only axis ("by_index") or in file order ("by_position").
+        """
+        if spec_loader.mapping not in UNCONFIRMED_MAPPINGS:
+            return
+        n_channels = len(spec_loader.target_spectra[0])
+        first = self.axis_labels[0] if self.axis_labels and len(self.axis_labels) == n_channels else "channel 1"
+        logger.warning("%s matched to the image channels without labels or values (%s): %s",
+                       source_name, spec_loader.mapping, spec_loader.position_note)
+        if spec_loader.mapping == "by_index":
+            title = "Spectrum Matched by Channel Number"
+            how = (f"Each row went to the image channel with its number: 0 to the first channel ({first}), "
+                   f"1 to the second, and so on for all {n_channels} channels.")
+            check = "Check that the file's channel numbers count the channels in the same order as the image."
+        else:
+            title = "Spectrum Matched by Channel Order"
+            how = (f"The file's first row went to the image's first channel ({first}), the second row to "
+                   f"the second channel, and so on for all {n_channels} channels.")
+            check = "Check that the file lists the channels in the same order as the image."
+        QtWidgets.QMessageBox.warning(
+            None,
+            title,
+            f"{source_name}: {spec_loader.position_note}.\n\nThe values were not interpolated. {how}\n\n{check}",
+        )
 
     def prepare_roi_from_external_spectrum(self, spec_loader: SpectrumLoader, component_number: int, index: int):
         spectrum_data = spec_loader.target_spectra[index]
@@ -3081,14 +3273,44 @@ class ROIManager(QtCore.QObject):
         self.new_roi_signal.emit(self.component_number_from_table_index(cur_index))
         return roi_id
 
+    def import_dropped_files(self, paths: list[str]) -> None:
+        """Import files dropped on the ROI manager, in drop order.
+
+        Spectrum files go through ``import_spectrum_file`` and .preset files
+        through ``import_lut_preset_file``, as with the Import menu. Runs
+        deferred (after the drop returned), so it checks the busy state again.
+        """
+        for path in paths:
+            if self.file_drop_blocked():
+                logger.warning("Dropped file %s not imported: seed building or analysis in progress.", path)
+                return
+            if os.path.splitext(path)[1].lower() in LUT_PRESET_EXTENSIONS:
+                self.import_lut_preset_file(path)
+            else:
+                self.import_spectrum_file(path)
+
     def load_presets(self):
         fpath, _ = QtWidgets.QFileDialog.getOpenFileName(None, "Load presets", "", "Preset Files (*.preset)")
         if not fpath:
             return
+        self.import_lut_preset_file(fpath)
 
-        colormap_colors, histogram_states, wavenumbers, seeds = ci.load_from_presets(fpath)
+    def import_lut_preset_file(self, fpath: str) -> None:
+        """Apply a result-viewer .preset file (LUTs, optionally its spectra as rows)."""
+        try:
+            colormap_colors, histogram_states, wavenumbers, seeds = ci.load_from_presets(fpath)
+            if colormap_colors is None:
+                raise ValueError("The file has no colormap_colors entry.")
+        except Exception as exc:
+            logger.warning("Failed to read LUT preset %s: %s", fpath, exc)
+            QtWidgets.QMessageBox.warning(
+                None,
+                "Preset Load Failed",
+                f"Could not read the preset file:\n{os.path.normpath(fpath)}\n\n{exc}",
+            )
+            return
 
-        fname = fpath.split('/')[-1].split('.')[0]
+        fname = os.path.splitext(os.path.basename(fpath))[0]
 
         mode_box = QtWidgets.QMessageBox()
         mode_box.setWindowTitle("Load LUT Preset")
@@ -3107,11 +3329,43 @@ class ROIManager(QtCore.QObject):
         if clicked == cancel_button or clicked is None:
             return
 
+        # load_from_presets returns np.array(None) when the file has no seeds line
+        seeds = [] if seeds is None or np.ndim(seeds) == 0 else seeds
+        spectrum_loader = None
+        if clicked == load_lut_and_rois_button and len(seeds) > 0:
+            # Put the spectra on this image's axis before anything changes, so a
+            # preset from another axis/unit can't delete the existing ROIs and
+            # then fail.
+            try:
+                # 1. Initialize the SpectrumLoader ONCE
+                spectrum_loader = SpectrumLoader(self.wavenumbers, target_labels=self.axis_labels,
+                                                 discrete_axis=self.spectral_axis_is_discrete)
+                spectrum_loader.wavenumbers = np.array(wavenumbers, dtype=float)
+
+                # 2. Populate the SpectrumLoader's internal lists (spectra and names)
+                for idx, seed in enumerate(seeds):
+                    spectrum_loader.spectra.append(np.array(seed, dtype=float))
+                    spectrum_loader.names.append(f"{fname} H{idx}")
+
+                # 3. Process all spectra (interpolation/cutting) simultaneously.
+                spectrum_loader.prepare_spectrum()
+                # before the delete-ROIs question, so the user knows before deciding
+                self._warn_if_matched_by_channel_order(spectrum_loader, os.path.basename(fpath))
+            except Exception as exc:
+                logger.warning("Spectra of preset %s not imported: %s", fpath, exc)
+                QtWidgets.QMessageBox.warning(
+                    None,
+                    "Preset Spectra Not Imported",
+                    f"The spectra in {os.path.basename(fpath)} could not be put on this image's "
+                    f"spectral axis:\n\n{exc}\n\nOnly the LUTs are applied.",
+                )
+                spectrum_loader = None
+
         preset_components = list(range(len(colormap_colors)))
         for idx, color in enumerate(colormap_colors):
             self._set_component_color(idx, QColor(*color), emit_signal=False)
 
-        if clicked == load_lut_and_rois_button:
+        if spectrum_loader is not None:
             # Check if ROIs exist and ask user to delete them before importing new spectra.
             if len(self.rois) > 0:
                 reply = QtWidgets.QMessageBox.question(
@@ -3125,18 +3379,6 @@ class ROIManager(QtCore.QObject):
                     # We must iterate over a copy of the list because remove_roi modifies self.rois
                     for roi in self.rois.copy():
                         self.remove_roi(roi)
-
-            # 1. Initialize the SpectrumLoader ONCE
-            spectrum_loader = SpectrumLoader(self.wavenumbers)
-            spectrum_loader.wavenumbers = np.array(wavenumbers)
-
-            # 2. Populate the SpectrumLoader's internal lists (spectra and names)
-            for idx, seed in enumerate(seeds):
-                spectrum_loader.spectra.append(np.array(seed))
-                spectrum_loader.names.append(f"{fname} H{idx}")
-
-            # 3. Process all spectra (interpolation/cutting) simultaneously.
-            spectrum_loader.prepare_spectrum()
 
             # 4. Create ROI rows from the imported spectra.
             for idx in range(len(spectrum_loader.target_spectra)):
@@ -3190,16 +3432,21 @@ class ROIManager(QtCore.QObject):
             except Exception:  # pragma: no cover - callback is app code
                 logger.debug("Diagnostics dirty callback failed", exc_info=True)
 
-    def set_row_seed_enabled(self, row: int, enabled: bool) -> None:
+    def set_row_seed_enabled(self, row: int, enabled: bool, by_axis: bool = False) -> None:
         """Toggle whether a row's spectrum participates as an H seed.
 
         A disabled row stays in the table (its ROI, plots, and subtraction
         role keep working) but the seed assembly skips it. The Name cell is
         grayed out so the state is visible; the row's context menu toggles it
         back.
+
+        ``by_axis`` marks a toggle made because an imported spectrum stopped
+        (or started) fitting the spectral axis; only those are undone
+        automatically. Any other toggle is the user's and is left alone.
         """
         if not (0 <= row < len(self.rois)):
             return
+        self.rois[row].seed_off_for_axis = bool(by_axis and not enabled)
         self.rois[row].seed_H_enabled = bool(enabled)
         self._style_row_seed_state(row, enabled)
         logger.info("Row %d H seed %s", row + 1, "enabled" if enabled else "disabled")
@@ -3777,7 +4024,10 @@ class ROIManager(QtCore.QObject):
         file_name, _ = QtWidgets.QFileDialog.getSaveFileName(None, "Export ROI", f"{roi.label}", "CSV Files (*.csv)")
         if not file_name:
             return # Cancelled
-        np.savetxt(f"{file_name}", signal, delimiter=",", header=header, comments='', fmt=fmt)
+        # UTF-8 with BOM: channel labels may hold characters the locale code page
+        # (np.savetxt's default, e.g. cp1252) can't encode; the BOM lets Excel detect it
+        np.savetxt(f"{file_name}", signal, delimiter=",", header=header, comments='', fmt=fmt,
+                   encoding="utf-8-sig")
         logger.info(f"Exported ROI {roi_idx} to {file_name}")
 
     def remove_roi(self, roi: pg.ROI):

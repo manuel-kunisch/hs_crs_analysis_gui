@@ -108,7 +108,7 @@ For label-only fluorescence or filter-channel data:
 }
 ```
 
-This creates a channel-index x-axis and uses the labels for display. If external spectra should be interpolated later, provide numerical `custom_values` as well.
+This creates a channel-index x-axis and uses the labels for display. External spectra loaded later are matched to these channels by label, not interpolated; see [Matching the spectral axis](03a_loading_custom_seed_spectra.md#matching-the-spectral-axis).
 
 
 ## What Is Saved

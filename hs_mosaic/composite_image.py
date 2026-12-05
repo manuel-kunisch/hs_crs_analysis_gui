@@ -2024,7 +2024,9 @@ class CompositeImageViewWidget(QMainWindow):
             [axis_values[i], *self.spectral_cmps[:, i].tolist()]
             for i in range(self.spectral_cmps.shape[1])
         ]
-        np.savetxt(file_path, rows, delimiter=",", header=header, comments='', fmt='%s')
+        # UTF-8 with BOM: channel labels may hold characters the locale code page
+        # (np.savetxt's default, e.g. cp1252) can't encode; the BOM lets Excel detect it
+        np.savetxt(file_path, rows, delimiter=",", header=header, comments='', fmt='%s', encoding="utf-8-sig")
         logger.info(f"Saved H components to {file_path}")
 
     @staticmethod
